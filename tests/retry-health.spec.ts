@@ -1,6 +1,7 @@
-import { afterEach, expect, it } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 import type { BackendEvent } from '../src/backend/types.ts'
-import { RetryHealth } from '../src/app/retry-health.ts'
+import { BudgetHold, RetryHealth } from '../src/app/retry-health.ts'
+import { Later } from '../src/app/effects.ts'
 import { WORKER, sessionsFixture } from './fixtures/sessions.ts'
 
 const epoch = Date.parse('2026-09-21T08:00:00Z')
@@ -85,4 +86,58 @@ it('feeds Sessions from backend events: the models health entry and the session 
   sessions.dispose()
   f.backend.emit(retry(WORKER, 1))
   expect(sessions.modelRetry(WORKER)).toEqual({})
+})
+
+it('holds relays and session starts while the usage limit is reached, shows when it resets, and wakes the main Session after', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+  vi.setSystemTime(epoch)
+  try {
+    const f = sessionsFixture()
+    fixtures.push(f)
+    const sessions = f.make()
+    sessions.install()
+    await sessions.ensure(WORKER, '/tmp/work', 'T1', 'worker')
+    const resetsAt = new Date(epoch + 3_600_000).toISOString()
+    f.backend.script(WORKER, [{ exit: { code: 143, signal: null, error: { class: 'budget-hold', code: 'usage_limit', message: `usage limit reached until ${resetsAt}`, resetsAt } } }])
+    await sessions.prompt(WORKER, 'request', 'hello', 'queue')
+    await vi.advanceTimersByTimeAsync(0)
+    expect(sessions.hold.active()).toBe(true)
+    expect(f.health.set).toHaveBeenLastCalledWith(expect.objectContaining({ state: 'error', detail: expect.stringContaining(resetsAt) }))
+    const relayLimit = f.effects.handle.mock.calls.find(call => call[0] === 'relay')![2].limit as () => number
+    expect(relayLimit()).toBe(0)
+    // No message starts a process meanwhile, which would only hit the limit again.
+    await expect(sessions.prompt(WORKER, 'again', 'hello', 'queue')).rejects.toBeInstanceOf(Later)
+    expect(f.open).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(3_600_000 - 1)
+    expect(sessions.hold.active()).toBe(true)
+    expect(f.effects.enqueue).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(sessions.hold.active()).toBe(false)
+    expect(relayLimit()).toBe(1)
+    expect(f.health.set).toHaveBeenLastCalledWith({ state: 'ready', detail: 'No managed session is waiting on a model API retry' })
+    expect(f.effects.enqueue).toHaveBeenCalledWith('relay', `usage-limit-reset:${resetsAt}`, { text: expect.stringContaining('usage limit') })
+  } finally { vi.useRealTimers() }
+})
+
+it('extends a hold to a later reset, keeps the earlier end otherwise, and holds at least a minute for a reset already past', () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+  vi.setSystemTime(epoch)
+  try {
+    const hold = new BudgetHold()
+    const ended: (string | undefined)[] = []
+    hold.onChange(end => { ended.push(end) })
+    hold.start(at(600))
+    hold.start(at(300))
+    expect(hold.endsAt()).toBe(at(600))
+    hold.start(at(900))
+    expect(hold.endsAt()).toBe(at(900))
+    vi.advanceTimersByTime(900_000)
+    expect(hold.active()).toBe(false)
+    expect(ended).toEqual([undefined, undefined, at(900)])
+    hold.start(at(-60))
+    expect(hold.endsAt()).toBe(at(960))
+    hold.start('not a time')
+    expect(hold.endsAt()).toBe(at(900 + 15 * 60))
+    hold.dispose()
+  } finally { vi.useRealTimers() }
 })

@@ -40,8 +40,11 @@ import type { ResourceHost } from './resources.ts'
 import { mainTools, type MainToolsHost } from './tools/main.ts'
 import { executorTools, type ExecutorToolsHost } from './tools/executor.ts'
 
-/** Host variables a session's child process gets, besides the worker git variables; W0 found Claude Code cannot log in without `USER`. */
-export const SESSION_ENV: readonly string[] = ['PATH', 'HOME', 'USER', 'LANG', 'TMPDIR']
+/**
+ * Host variables a session's child process gets, besides the worker git variables; W0 found Claude Code cannot log in without `USER`.
+ * `CLAUDE_CONFIG_DIR`, when the host sets it, is where the login and the transcripts the backend reads live.
+ */
+export const SESSION_ENV: readonly string[] = ['PATH', 'HOME', 'USER', 'LANG', 'TMPDIR', 'CLAUDE_CONFIG_DIR']
 /** How many transcript entries a resource read loads at most. */
 const TRANSCRIPT_LIMIT = 10_000
 
@@ -262,7 +265,11 @@ export class Runtime implements SourceHost {
     }
     this.sessions.install()
     this.executor.install()
-    await this.sessions.ensure(this.masterId, this.machine.stateDir, 'claude-superagent orchestrator', 'orchestrator')
+    // An empty directory of its own: its sandboxed Bash may write its working directory, and the state directory holds the database,
+    // the git configuration the host's own git reads, and the skills every session loads.
+    const routerCwd = join(this.machine.stateDir, 'router-cwd')
+    mkdirSync(routerCwd, { recursive: true, mode: 0o700 })
+    await this.sessions.ensure(this.masterId, routerCwd, 'claude-superagent orchestrator', 'orchestrator')
     for (const id of this.settings.syncable()) await this.settings.sync(id).catch(() => { /* sync() records its failure in health. */ })
     // If stop() was called while awaiting setup, session creation, or policy sync, do not start background loops.
     if (this.closing()) return

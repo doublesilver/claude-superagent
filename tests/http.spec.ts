@@ -1,5 +1,5 @@
 import { request } from 'node:http'
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, expect, it } from 'vitest'
@@ -134,6 +134,29 @@ it('reads and writes the machine limits of the configuration file atomically, mo
     expect(await call('PUT', 'deployment', { revision: current, limits: { admissionContextTimeoutMs: 999_999 } })).toMatchObject({ status: 400 })
     expect(await call('PUT', 'deployment', { revision: current, limits: { port: 1 } })).toMatchObject({ status: 400 })
     expect(JSON.parse(readFileSync(file, 'utf8')).limits).toEqual({ admissionContextMaxPages: 7 })
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+it('saves through a symlinked configuration file, keeping the link, and reports a missing directory as the server\'s problem', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'deployment-'))
+  try {
+    mkdirSync(join(dir, 'dotfiles'))
+    const real = join(dir, 'dotfiles', 'config.json'), link = join(dir, 'config.json')
+    writeFileSync(real, JSON.stringify({ limits: { promptMaxChars: 5000 } }))
+    symlinkSync(real, link)
+    const call = await serve({}, { configFile: link })
+    const { revision } = (await call('GET', 'deployment')).body as { revision: number }
+    expect(await call('PUT', 'deployment', { revision, limits: { promptMaxChars: 2000 } })).toMatchObject({ status: 200, body: { saved: true } })
+    expect(lstatSync(link).isSymbolicLink()).toBe(true)
+    expect(JSON.parse(readFileSync(real, 'utf8'))).toEqual({ limits: { promptMaxChars: 2000 } })
+    expect(readdirSync(join(dir, 'dotfiles'))).toEqual(['config.json'])
+
+    const missing = await serve({}, { configFile: join(dir, 'gone', 'config.json') })
+    const first = await missing('GET', 'deployment')
+    const saved = await missing('PUT', 'deployment', { revision: first.body.revision, limits: { promptMaxChars: 2000 } })
+    expect(saved.status).toBe(500)
+    expect(saved.body.error).toContain(join(dir, 'gone'))
+    expect(saved.body.error).toContain('does not exist')
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
 

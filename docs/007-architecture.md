@@ -302,7 +302,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/config.ts` | The machine configuration file: its zod schema, loading, and a `Volatile` view reloaded when the file changes; it never holds secrets |
 | `src/app/server.ts` | `ManagementServer`: the loopback HTTP server for `/orchestrator/api` and the panel's static files, with the Host header check |
 | `src/backend/types.ts` | The `ClaudeBackend` contract: sessions, deliveries, events and results shared by the CLI, SDK and fake backends |
-| `src/backend/profiles.ts` | The worker and router tool profiles: tools, permission rules, the foreground Bash cap and the router's no-wait guard |
+| `src/backend/profiles.ts` | The worker and router tool profiles: tools, permission rules, the foreground Bash cap and the router's no-wait guard; the isolation settings (sandbox, write block, read and write deny rules, allowed hosts) both backends pass |
 | `src/backend/ids.ts` | Deterministic message UUIDs, so a retried delivery reuses its identity |
 | `src/backend/errors.ts` | The classification of Claude failures into transient, budget hold and permanent |
 | `src/backend/fake.ts` | `FakeBackend`: a scripted, deterministic backend for tests |
@@ -431,11 +431,12 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/host-tools.spec.ts` | Every host tool: unique names and schemas that convert to MCP raw shapes, with the strict checks applied when run |
 | `tests/backend-cli.spec.ts` | `CliBackend` on a fake `claude` that replays recorded frames: the contract, arguments, environment guards and login checks, and the idle TTL on a fake clock |
 | `tests/backend-sdk.spec.ts` | `SdkBackend` on an injected `query`: the contract and its options |
+| `tests/backend-sdk-isolation.spec.ts` | `SdkBackend` passes the isolation settings as the SDK's `settings` option |
 | `tests/mcp-http.spec.ts` | The host MCP server: tokens and the separation of main and worker tools |
 | `tests/executor.spec.ts` | Background work, handoff, the reserved slot and retries of `ClaudeExecutor` |
 | `tests/backend-contract.spec.ts` | The `ClaudeBackend` contract suite, run against `FakeBackend` |
 | `tests/backend-errors.spec.ts` | One case per row of the failure classification |
-| `tests/profiles.spec.ts` | The worker and router tool profiles |
+| `tests/profiles.spec.ts` | The worker and router tool profiles, and the isolation settings: what each session may read, write and reach |
 | `tests/takeover.spec.ts` | Takeover of a Ticket's Session: its route, a busy turn left to end, Inputs held and delivered on release, the flag kept across a restart |
 | `tests/config.spec.ts` | The configuration file: defaults, refused keys and reloads |
 | `tests/subprocess.spec.ts` | Spawning: removed credentials, timeouts and aborts |
@@ -639,7 +640,7 @@ Most built-in instructions live in `prompts/*.md`, with one sentence per line jo
 
 ## Configuration reload
 
-Every configuration key except `stateDir` is volatile. The panel's Deployment settings write the limits to `config.json`; `watchConfig` re-reads the file when it changes, and claude-superagent reads each limit when it uses it, so a change applies without a restart.
+Every configuration key except `stateDir`, `backend`, `claudePath`, `idleTtlMs` and `isolation` is volatile; those apply after a restart. The panel's Deployment settings write the limits to `config.json`; `watchConfig` re-reads the file when it changes, and claude-superagent reads each limit when it uses it, so a change applies without a restart.
 
 A settings save that changes a Source field setup reads, such as an account's CLI, and any save while setup waits, restarts claude-superagent in the same process (`src/main.ts` halts the Runtime and boots a new one on the same configuration).
 

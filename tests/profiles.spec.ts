@@ -1,12 +1,15 @@
 /** The worker and router profiles keep what cordis.patch.yml configured for the earlier host. */
-import { describe, expect, it } from 'vitest'
-import { CLI_COMMON_ARGS, CLI_ISOLATION_ARGS, NO_WAIT_MAX_TIMEOUT_MS, ROUTER_PROFILE, WORKER_PROFILE, blockedCommandRules, isolationSettings, profileEnv, profileFor, readDenyRules,
-  roleOptions, withBlockedCommands } from '../src/backend/profiles.ts'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { CLI_COMMON_ARGS, CLI_ISOLATION_ARGS, DEFAULT_ALLOWED_DOMAINS, NO_WAIT_MAX_TIMEOUT_MS, ROUTER_PROFILE, WORKER_PROFILE, blockedCommandRules, isolationSettings, profileEnv,
+  profileFor, readDenyRules, roleOptions, withBlockedCommands } from '../src/backend/profiles.ts'
 
 describe('profiles', () => {
   it('gives the worker the work tools and every host tool', () => {
     expect(WORKER_PROFILE.builtinTools).toEqual(['Bash', 'Read', 'Write', 'Edit', 'Glob', 'Grep', 'WebSearch', 'Skill', 'TodoWrite', 'Agent'])
-    expect(WORKER_PROFILE.allowedTools).toEqual([...WORKER_PROFILE.builtinTools, 'mcp__sa__*'])
+    expect(WORKER_PROFILE.allowedTools).toHaveLength(WORKER_PROFILE.builtinTools.length + 1)
   })
   it('keeps the router read-only: no Write, Edit or Agent', () => {
     expect(ROUTER_PROFILE.builtinTools).toEqual(['Bash', 'Read', 'Skill'])
@@ -48,9 +51,100 @@ describe('profiles', () => {
     expect(readDenyRules('/home/u/dir/')).toEqual(['Read(//home/u/dir/)', 'Read(//home/u/dir/**)'])
   })
   it('combines sandbox denyRead and Read deny rules, forbids unsandboxed commands, and installs the hook (W0 #7: any one alone leaks)', () => {
-    const settings = isolationSettings({ hookCommand: 'node hook.js --cap-ms 5000', denyPaths: ['/a', '/b', '/a'] }) as any
-    expect(settings.sandbox).toEqual({ enabled: true, failIfUnavailable: true, allowUnsandboxedCommands: false, filesystem: { denyRead: ['/a', '/b'] } })
-    expect(settings.permissions.deny).toEqual(['Read(//a)', 'Read(//a/**)', 'Read(//b)', 'Read(//b/**)'])
+    const settings = isolationSettings({ ...BASE, hookCommand: 'node hook.js --cap-ms 5000', denyRead: ['/a', '/b', '/a'] }) as any
+    expect(settings.sandbox).toMatchObject({ enabled: true, failIfUnavailable: true, allowUnsandboxedCommands: false })
+    expect(settings.sandbox.filesystem.denyRead).toEqual(expect.arrayContaining(['/a', '/b']))
+    expect(settings.sandbox.filesystem.denyRead.filter((path: string) => path === '/a')).toHaveLength(1)
+    expect(settings.permissions.deny).toEqual(expect.arrayContaining(['Read(//a)', 'Read(//a/**)', 'Read(//b)', 'Read(//b/**)']))
     expect(settings.hooks.PreToolUse).toEqual([{ matcher: 'Bash', hooks: [{ type: 'command', command: 'node hook.js --cap-ms 5000' }] }])
+    expect(isolationSettings(BASE)).not.toHaveProperty('hooks')
+  })
+})
+
+/** A state directory laid out as the host writes it: the database, `run/`, shims, git config, skills, and two tickets' worktrees. */
+function stateFixture(): { root: string; state: string; home: string; own: string; other: string } {
+  const root = mkdtempSync(join(tmpdir(), 'isolation-'))
+  dirs.push(root)
+  const state = join(root, 'state'), home = join(root, 'home')
+  for (const dir of ['run', 'worker-bin', 'skills/r1', 'plugins/worker-t1', 'work/t1-own', 'work/t2-other']) mkdirSync(join(state, dir), { recursive: true })
+  for (const file of ['orchestrator.sqlite', 'orchestrator.sqlite-wal', 'worker-gitconfig']) writeFileSync(join(state, file), '')
+  mkdirSync(home)
+  return { root, state, home, own: join(state, 'work', 't1-own'), other: join(state, 'work', 't2-other') }
+}
+const dirs: string[] = []
+afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }) })
+const BASE = { cwd: '/srv/state/work/t1', stateDir: '/srv/state', claudeConfigDir: '/home/u/.claude', home: '/home/u' }
+
+describe('isolation settings', () => {
+  it('limits the file tools to the working directory and pre-approves Write and Edit only there (C1)', () => {
+    expect(WORKER_PROFILE.allowedTools).toEqual(['Bash', 'Read', 'Write(*)', 'Edit(*)', 'Glob', 'Grep', 'WebSearch', 'Skill', 'TodoWrite', 'Agent', 'mcp__sa__*'])
+    expect(WORKER_PROFILE.allowedTools).not.toContain('Write')
+    expect(WORKER_PROFILE.allowedTools).not.toContain('Edit')
+    expect((isolationSettings(BASE) as any).permissions.blockWritesOutsideWorkingDirectories).toBe(true)
+  })
+  it('denies writes to the installation, the LaunchAgents, Claude Code settings and hooks, and the configuration file, by Edit rule and sandbox alike (C1)', () => {
+    const settings = isolationSettings({ ...BASE, denyWrite: ['/opt/claude-superagent', '/home/u/.config/claude-superagent/config.json'] }) as any
+    for (const path of ['/opt/claude-superagent', '/home/u/.config/claude-superagent/config.json', '/home/u/Library/LaunchAgents', '/home/u/.claude/settings.json',
+      '/home/u/.claude/settings.local.json', '/home/u/.claude/hooks', '/home/u/.claude/plugins', '/home/u/.claude/skills', '/home/u/.claude.json']) {
+      expect(settings.sandbox.filesystem.denyWrite).toContain(path)
+      expect(settings.permissions.deny).toContain(`Edit(/${path}/**)`)
+      expect(settings.permissions.deny).toContain(`Edit(/${path})`)
+    }
+  })
+  it('lets a worker write and read only its own worktree inside the state directory, never the database, run/, shims, git config, skills or other worktrees (C1, H1, H2)', () => {
+    const f = stateFixture()
+    const settings = isolationSettings({ cwd: f.own, stateDir: f.state, claudeConfigDir: join(f.home, '.claude'), home: f.home }) as any
+    const writes: string[] = settings.sandbox.filesystem.denyWrite
+    for (const name of ['orchestrator.sqlite', 'orchestrator.sqlite-wal', 'orchestrator.sqlite-shm', 'run', 'worker-bin', 'worker-gitconfig', 'skills', 'plugins', 'router-cwd']) {
+      expect(writes).toContain(join(f.state, name))
+      expect(settings.permissions.deny).toContain(`Edit(/${join(f.state, name)}/**)`)
+    }
+    expect(writes).toContain(f.other)
+    // Nothing that holds the worker's own directory is denied, or the deny would win over its own writes.
+    for (const path of [...writes, ...settings.sandbox.filesystem.denyRead.filter((path: string) => path !== f.state)]) expect(f.own.startsWith(path)).toBe(false)
+    // Sandboxed commands: the whole state directory is unreadable, re-opened for the worktree and for what git, the shims and skills need.
+    expect(settings.sandbox.filesystem.denyRead).toContain(f.state)
+    expect(settings.sandbox.filesystem.allowRead).toEqual(expect.arrayContaining([f.own, join(f.state, 'worker-bin'), join(f.state, 'worker-gitconfig'), join(f.state, 'skills'), join(f.state, 'plugins')]))
+    expect(settings.sandbox.filesystem.allowRead).not.toContain(join(f.state, 'run'))
+    // The Read tool: the database, run/ and the other worktree are denied; the worktree itself is not.
+    for (const path of [join(f.state, 'orchestrator.sqlite'), join(f.state, 'run'), f.other]) expect(settings.permissions.deny).toContain(`Read(/${path}/**)`)
+    expect(settings.permissions.deny.some((rule: string) => rule.startsWith(`Read(/${f.own}`) || rule === `Read(/${f.state})` || rule === `Read(/${join(f.state, 'work')})`)).toBe(false)
+  })
+  it('gives the orchestrator a dedicated directory: everything else in the state directory is denied to it (H1)', () => {
+    const f = stateFixture()
+    const cwd = join(f.state, 'router-cwd')
+    mkdirSync(cwd)
+    const settings = isolationSettings({ cwd, stateDir: f.state, claudeConfigDir: join(f.home, '.claude'), home: f.home }) as any
+    for (const name of ['orchestrator.sqlite', 'worker-gitconfig', 'skills', 'work']) expect(settings.sandbox.filesystem.denyWrite).toContain(join(f.state, name))
+    expect(settings.sandbox.filesystem.denyWrite).not.toContain(cwd)
+    expect(settings.sandbox.filesystem.denyWrite).not.toContain(f.state)
+  })
+  it('denies a worker the other tickets\' worktrees when the execution root is outside the state directory, but never the home directory (H2)', () => {
+    const f = stateFixture()
+    const root = join(f.root, 'tickets')
+    for (const name of ['a', 'b']) mkdirSync(join(root, name), { recursive: true })
+    const settings = isolationSettings({ cwd: join(root, 'a'), stateDir: f.state, claudeConfigDir: join(f.home, '.claude'), home: f.home }) as any
+    expect(settings.sandbox.filesystem.denyRead).toContain(root)
+    expect(settings.sandbox.filesystem.allowRead).toContain(join(root, 'a'))
+    expect(settings.permissions.deny).toContain(`Read(/${join(root, 'b')}/**)`)
+    const inHome = isolationSettings({ cwd: join(f.home, 'ticket'), stateDir: f.state, claudeConfigDir: join(f.home, '.claude'), home: f.home }) as any
+    expect(inHome.sandbox.filesystem.denyRead).not.toContain(f.home)
+  })
+  it('denies reading the built-in secret locations: gh, lark-cli, ssh, aws, ~/.config/claude and the Claude Code credentials (H2)', () => {
+    const settings = isolationSettings(BASE) as any
+    for (const path of ['/home/u/.config/gh', '/home/u/.lark-cli', '/home/u/.ssh', '/home/u/.aws', '/home/u/.config/claude', '/home/u/.claude/.credentials*', '/srv/state/run']) {
+      expect(settings.sandbox.filesystem.denyRead).toContain(path)
+      expect(settings.permissions.deny).toContain(`Read(/${path}/**)`)
+    }
+  })
+  it('allows the GitHub, package registry and Feishu/Lark hosts by default, or the configured list, and never loopback (H3, H4)', () => {
+    expect((isolationSettings(BASE) as any).sandbox.network.allowedDomains).toEqual([...DEFAULT_ALLOWED_DOMAINS])
+    expect(DEFAULT_ALLOWED_DOMAINS).toEqual(expect.arrayContaining(['github.com', 'api.github.com', '*.githubusercontent.com', 'registry.npmjs.org', 'registry.yarnpkg.com',
+      'pypi.org', 'files.pythonhosted.org', 'open.feishu.cn', 'open.larksuite.com']))
+    const custom = isolationSettings({ ...BASE, allowedDomains: ['example.com'] }) as any
+    expect(custom.sandbox.network).toEqual({ allowedDomains: ['example.com'] })
+    // The management API listens on 127.0.0.1: local binding stays off (settings-reference `sandbox.network.allowLocalBinding`, default false).
+    expect(custom.sandbox.network).not.toHaveProperty('allowLocalBinding')
+    for (const domain of DEFAULT_ALLOWED_DOMAINS) expect(domain).not.toMatch(/localhost|^127\.|^\[/)
   })
 })

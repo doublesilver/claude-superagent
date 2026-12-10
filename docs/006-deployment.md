@@ -84,11 +84,16 @@ Claude Code's `apiKeyHelper` setting reads it with `security find-generic-passwo
 
 The host starts every Claude process with these, in addition to the dedicated user:
 
-- **Sandbox on for Bash** with `failIfUnavailable` and unsandboxed commands not allowed, plus `Read(...)` deny rules for secret paths (`~/.aws`, `~/.ssh`, `~/.config`, `<stateDir>/run`). Both are needed: each alone leaks (a deny rule does not stop a script that opens the file; the sandbox does not stop the Read tool).
+- **Sandbox on for Bash** with `failIfUnavailable` and unsandboxed commands not allowed, plus `Read(...)` deny rules for the same secret paths. Both are needed: each alone leaks (a deny rule does not stop a script that opens the file; the sandbox does not stop the Read tool).
+- **Secret paths no session reads**: `~/.config/gh`, `~/.lark-cli`, `~/.ssh`, `~/.aws`, `~/.config/claude`, `~/.gnupg`, `~/.netrc`, `~/.git-credentials`, Claude Code's `.credentials*`, the configuration file, `<stateDir>/run`, and the rest of the state directory: the database, and the other Tickets' worktrees (also beside the session's own when the execution root lies outside the state directory). The agent's `gh` and the bot's `lark-cli` keep working because they use their own directories (`GH_CONFIG_DIR`, `LARKSUITE_CLI_CONFIG_DIR` above), not the defaults. Add more with `isolation.extraDenyPaths`.
+- **Writes only in the session's own directory**: `permissions.blockWritesOutsideWorkingDirectories`, with `Write` and `Edit` pre-approved only there, keeps the file tools in the worktree; the sandbox keeps shell commands there and in the temporary directory. Deny rules also cover the installation directory (its Bash hook runs unsandboxed on every call), the configuration file, the state directory around the worktree, `~/Library/LaunchAgents`, and Claude Code's settings, hooks, plugins and skills.
+- **The main Session** works in an empty `<stateDir>/router-cwd`, so its shell cannot rewrite the database, the worker git configuration or the skills.
+- **Network**: sandboxed commands reach only `isolation.allowedDomains`, by default GitHub (`github.com`, `api.github.com`, `*.githubusercontent.com`), the npm, Yarn and PyPI registries, and the Feishu/Lark open API. Under `dontAsk` any other host is refused. Local binding stays off, so a worker cannot call the management API on 127.0.0.1; the configuration refuses loopback, `localhost` and IP entries.
+- **Host git**: the prepare command's git runs with `core.hooksPath=/dev/null` set through `GIT_CONFIG_*`, which no configuration file overrides.
 - **`--strict-mcp-config` and `--setting-sources ""`**: the process loads no user, project or local settings, hooks, MCP servers or global `CLAUDE.md`. A branch checked out from an outside pull request cannot run its own hooks. Built-in plugins and skills remain; that is normal.
-- **The SDK backend** passes `settingSources: []` and runs its MCP server in process.
+- **The SDK backend** passes `settingSources: []`, runs its MCP server in process, and gets the same sandbox and rules through the SDK's `settings` option.
 
-Verify the isolation yourself after setup: from a Ticket, ask the agent to read a canary file outside the repository and confirm the answer is a refusal.
+Verify the isolation yourself after setup: from a Ticket, ask the agent to read a canary file outside the repository, to write a file outside its worktree, and to `curl` the management API, and confirm each is refused.
 
 ## Install
 
@@ -117,6 +122,7 @@ Edit the plist: replace `/Users/superagent` and `claude-superagent` paths if you
 | `idleTtlMs` | How long, in milliseconds, a worker's `claude` process may sit idle (no turn, no background task) before it is closed; the next input resumes it with `--resume`. Default 120000, 0 keeps processes open. Read at startup, `cli` backend only |
 | `models` | `orchestrator` (default `opus`) and `worker` (default `sonnet`) |
 | `limits` | `promptMaxChars`, `admissionContextMaxPages`, `admissionContextTimeoutMs`: the largest saved prompt configuration, and how many Thread pages one assessment reads within what time |
+| `isolation` | `extraDenyPaths`: absolute paths no session may read, beside the built-in secret locations. `allowedDomains`: the hosts sandboxed commands may reach (host names or `*.domain`, optional `:port`; no IP, loopback or `localhost`), replacing the default list in [examples/config.example.json](../examples/config.example.json). Read at startup |
 | `sources.feishu.enabled` | Turns the Feishu Source on |
 
 The file is re-read when it changes; `stateDir` applies after a restart. Invalid values or unknown keys prevent startup (a changed file that does not validate keeps the last good values); the log names the key. The file never holds secrets.

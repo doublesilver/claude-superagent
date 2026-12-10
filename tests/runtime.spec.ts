@@ -1020,7 +1020,9 @@ it('runs the prepare command once for a new ticket, under the execution root wit
   prepare('git -C /srv/widgets worktree add "$SUPERAGENT_DIR" -b "agent/$SUPERAGENT_NAME"')
   const { ticket } = await acceptedTicket()
   expect(runs()).toEqual([expect.objectContaining({ argv: ['sh', '-c', 'git -C /srv/widgets worktree add "$SUPERAGENT_DIR" -b "agent/$SUPERAGENT_NAME"'], cwd: join(directory, 'work'),
-    env: expect.objectContaining({ SUPERAGENT_DIR: ticket.execution!.directory, SUPERAGENT_NAME: ticket.execution!.name, SUPERAGENT_GITHUB_REPOSITORY: 'acme/widgets', SUPERAGENT_FEISHU_CHAT: CHAT }) })])
+    env: expect.objectContaining({ SUPERAGENT_DIR: ticket.execution!.directory, SUPERAGENT_NAME: ticket.execution!.name, SUPERAGENT_GITHUB_REPOSITORY: 'acme/widgets', SUPERAGENT_FEISHU_CHAT: CHAT,
+      // The host's unsandboxed git runs no hook a config file names: the hooks path is set where no config file overrides it (H1).
+      GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null' }) })])
   // A retry reuses the prepared directory.
   await runTool(`worker-${ticket.id}`, 'orchestrator_report', { state: 'failed', summary: 'offline' })
   await runtime.engine.retryTicket(ticket.id)
@@ -1444,7 +1446,8 @@ it('refuses an ended ticket\'s worker its tools, and restricts the main Session 
   // A worker keeps only the profile's work tools: none that ask a person or change its own settings, whatever Claude Code offers.
   const worker = recorded.specs.get(sessionId)!.profile
   expect(worker.builtinTools).toEqual(['Bash', 'Read', 'Write', 'Edit', 'Glob', 'Grep', 'WebSearch', 'Skill', 'TodoWrite', 'Agent'])
-  expect(worker.allowedTools).toEqual([...worker.builtinTools, 'mcp__sa__*'])
+  // Write and Edit are pre-approved only in the worker's working directory (C1).
+  expect(worker.allowedTools).toEqual(['Bash', 'Read', 'Write(*)', 'Edit(*)', 'Glob', 'Grep', 'WebSearch', 'Skill', 'TodoWrite', 'Agent', 'mcp__sa__*'])
 })
 
 it('gives an explicit ticket\'s worker a prompt without the limits of an inferred Mandate', async () => {
@@ -1556,6 +1559,15 @@ it('creates an Executor Session under the worker profile, and the main Session u
   expect(recorded.specs.get(runtime.masterId)).toMatchObject({ role: 'orchestrator', profile: { noWaitGuard: true, backgroundTasks: false }, systemPrompt: { mode: 'replace' } })
 })
 
+it('starts the main Session in an empty directory of its own, not the state directory its Bash could rewrite (H1)', async () => {
+  const { sessionId } = await acceptedTicket()
+  const router = recorded.specs.get(runtime.masterId)!
+  expect(router.cwd).toBe(join(directory, 'router-cwd'))
+  expect(router.cwd).not.toBe(directory)
+  expect(readdirSync(router.cwd)).toEqual([])
+  expect(recorded.specs.get(sessionId)!.cwd).toBe(runtime.store.tickets.open()[0]!.execution!.directory)
+})
+
 it('gives the Assignment a restart starts the messages the replaced one had delivered but no step took, once', async () => {
   const { ticket, sessionId } = await acceptedTicket()
   // A follow-up reaches the worker mid-turn, and the process stops before the session took it into its history.
@@ -1620,6 +1632,15 @@ it('gives each session only the allowlisted environment, its CLIs first on PATH,
     expect(Object.keys(env)).not.toContain('GH_TOKEN')
     expect(Object.keys(env)).not.toContain('SHELL')
   }
+})
+
+it('passes the host\'s Claude config directory to each session, so sessions log in and write transcripts where the backend reads them', async () => {
+  expect(runtime.sessionEnv()).not.toHaveProperty('CLAUDE_CONFIG_DIR')
+  await runtime.stop()
+  runtime = createRuntime({ backend, subprocess: subprocess as unknown as Subprocess, machine: testMachine({ stateDir: directory }), restart: restarts,
+    environment: { ...TEST_ENVIRONMENT, CLAUDE_CONFIG_DIR: '/cfg/claude' } })
+  await runtime.ready
+  expect(runtime.sessionEnv().CLAUDE_CONFIG_DIR).toBe('/cfg/claude')
 })
 
 it('waits for setup while Claude Code does not run or is older than it needs, and reports it as a deployment problem', async () => {

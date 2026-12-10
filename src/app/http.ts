@@ -1,7 +1,7 @@
 /** Loopback-only management HTTP routes with same-origin enforcement for the web panel. */
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { z } from 'zod'
-import { DeploymentSave, readDeployment, saveDeployment } from './deployment-config.ts'
+import { DeploymentSave, InvalidDeployment, readDeployment, saveDeployment } from './deployment-config.ts'
 import { THREAD_FILTERS, TICKET_FILTERS, type Api, type ApiResponse, type ModelCatalog, type RouteParams } from './api.ts'
 import { sourceSkills } from './context.ts'
 import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInParts, defaultPrompts, savePrompts, type Prompts }
@@ -226,8 +226,9 @@ function routes(runtime: HttpHost, options: ApiOptions): Routes {
     'GET deployment': () => readDeployment(options.configFile),
     'PUT deployment': async ({ body }) => {
       const request = DeploymentSave.parse(await body())
+      // A file the host cannot read or write is its own problem (500), not the request's.
       try { return { saved: saveDeployment(options.configFile, request), restarting: false } }
-      catch (error) { throw new RouteError(400, error instanceof Error ? error.message : String(error)) }
+      catch (error) { throw error instanceof InvalidDeployment ? new RouteError(400, error.message) : error }
     },
     'GET health': () => runtime.health,
   }

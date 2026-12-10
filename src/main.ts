@@ -1,5 +1,7 @@
 /** Process entry (`node lib/main.js --config <path>`): loads the configuration, wires the Runtime by hand, and stops it on SIGTERM/SIGINT. */
 import { mkdirSync, realpathSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { CliBackend } from './backend/cli.ts'
@@ -27,9 +29,22 @@ const SESSION_GRACE_MS = 5000
 /** One Runtime with its Sources and management server, as started and stopped together. */
 interface Running { runtime: Runtime; server: ManagementServer; stopSources: (() => Promise<void>)[] }
 
-/** Builds the backend the configuration names; the CLI backend runs `claudePath` with no API key in its environment. */
-function backendOf(config: SuperagentConfig): ClaudeBackend {
-  return config.backend === 'cli' ? new CliBackend({ stateDir: config.stateDir, command: [config.claudePath], idleTtlMs: config.idleTtlMs }) : new SdkBackend()
+/**
+ * The installation: `lib/` (or `src/` in development) and its dependencies. Its `hook-bash.js` runs unsandboxed on every Bash call,
+ * so no session may write here.
+ */
+export const INSTALL_DIR = dirname(dirname(fileURLToPath(import.meta.url)))
+
+/**
+ * Builds the backend the configuration names; the CLI backend runs `claudePath` with no API key in its environment. Both get the same
+ * isolation: the configuration file is unreadable (it names `claudePath`) and, with the installation, unwritable.
+ */
+function backendOf(config: SuperagentConfig, configFile: string): ClaudeBackend {
+  const { extraDenyPaths, allowedDomains } = config.isolation
+  const secretPaths = [configFile, ...extraDenyPaths], protectedPaths = [INSTALL_DIR, configFile]
+  if (config.backend === 'cli') return new CliBackend({ stateDir: config.stateDir, command: [config.claudePath], idleTtlMs: config.idleTtlMs, secretPaths, protectedPaths, allowedDomains })
+  return new SdkBackend({ isolation: { stateDir: config.stateDir, claudeConfigDir: process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), '.claude'),
+    denyRead: [...secretPaths, join(config.stateDir, 'run')], denyWrite: protectedPaths, allowedDomains } })
 }
 
 async function boot(config: Volatile<SuperagentConfig>, configFile: string, backend: ClaudeBackend, restart: () => void): Promise<Running> {
@@ -61,7 +76,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
   const configFile = values.config ?? configPath()
   const config = watchConfig(configFile, error => { console.warn(`claude-superagent keeps its last good configuration: ${error.message}`) })
   mkdirSync(config.get().stateDir, { recursive: true, mode: 0o700 })
-  const backend = backendOf(config.get())
+  const backend = backendOf(config.get(), configFile)
   // Restarts and the final stop run one after another, so a stop never races a Runtime that is still starting.
   let chain: Promise<unknown> = Promise.resolve()
   let running: Running | undefined

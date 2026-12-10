@@ -6,5 +6,10 @@
   "idleTtlMs": 120000,
   "models": { "orchestrator": "opus", "worker": "sonnet" },
   "limits": { "promptMaxChars": 100000, "admissionContextMaxPages": 10, "admissionContextTimeoutMs": 15000 },
-  "sources": { "feishu": { "enabled": false } }
+  "sources": { "feishu": { "enabled": false } },
+  "isolation": {
+    "extraDenyPaths": [],
+    "allowedDomains": ["github.com", "api.github.com", "*.githubusercontent.com", "registry.npmjs.org", "registry.yarnpkg.com", "pypi.org", "files.pythonhosted.org",
+      "open.feishu.cn", "accounts.feishu.cn", "open.larksuite.com", "accounts.larksuite.com"]
+  }
 }

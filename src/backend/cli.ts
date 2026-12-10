@@ -3,6 +3,7 @@
  * (PORT-PLAN 3.3 with the W0 corrections in docs/evidence/w0-claude-flags.md).
  */
 import { spawn as nodeSpawn, type ChildProcess } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { mkdir, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
@@ -30,8 +31,12 @@ export interface CliBackendOptions {
   claudeConfigDir?: string
   /** Command that runs `hook-bash`; default the built `hook-bash.js` next to this module, run with the current node. */
   hookCommand?: readonly string[]
-  /** Secret locations workers must not read (from config); `<stateDir>/run` is always added. */
+  /** Secret locations sessions must not read (from config), beside the built-in ones of `isolationSettings`; `<stateDir>/run` is always added. */
   secretPaths?: readonly string[]
+  /** Locations sessions must not write (the installation, the configuration file), beside the built-in ones of `isolationSettings`. */
+  protectedPaths?: readonly string[]
+  /** Hosts sandboxed commands may reach; default `DEFAULT_ALLOWED_DOMAINS`. */
+  allowedDomains?: readonly string[]
   /** Replaceable `child_process.spawn`, for tests. */
   spawn?: typeof nodeSpawn
   /** How long `open` waits for the CLI to answer its first control request. */
@@ -48,7 +53,14 @@ const DEFAULT_IDLE_TTL_MS = 120_000
 const IDLE_CLOSE_GRACE_MS = 5000
 const FALLBACK_MODELS = [{ id: 'opus', label: 'Opus' }, { id: 'sonnet', label: 'Sonnet' }, { id: 'haiku', label: 'Haiku' }]
 const quote = (word: string): string => /^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replaceAll("'", `'\\''`)}'`
-const safeName = (key: string): string => key.replace(/[^A-Za-z0-9._-]/g, '_')
+/** How many transcript entries a session keeps in memory, for the reads made before Claude Code wrote its transcript file. */
+export const TRANSCRIPT_MEMORY = 500
+/**
+ * The run file name of `key`: the key itself when it is plainly safe, else its sanitised form and a hash of the key, so two keys that
+ * sanitise alike (or differ only in case, on a case-insensitive disk) never share files.
+ */
+const safeName = (key: string): string => /^[a-z0-9][a-z0-9._-]*$/.test(key) ? key
+  : `${key.replace(/[^A-Za-z0-9._-]/g, '_')}+${createHash('sha256').update(key).digest('hex').slice(0, 8)}`
 const flatText = (content: unknown): string => typeof content === 'string' ? content
   : Array.isArray(content) ? content.map(block => block && typeof block === 'object' && (block as { type?: unknown }).type === 'text' ? String((block as { text?: unknown }).text ?? '') : '').join('') : ''
 
@@ -61,6 +73,8 @@ class CliSession implements SessionHandle {
   private readonly outstanding = new Set<string>()
   private readonly injected = new Set<string>()
   private readonly tasks = new Map<string, TaskInfo>()
+  /** Tasks `stopTask` reported stopped whose end the CLI has not announced yet. */
+  private readonly stopped = new Set<string>()
   private readonly controls = new Map<string, { resolve: (response: unknown) => void; reject: (error: Error) => void }>()
   /** Cancels the armed idle timer; set while the session is idle with no task. */
   private cancelIdle: (() => void) | undefined
@@ -94,12 +108,13 @@ class CliSession implements SessionHandle {
     if (child.stdout) createInterface({ input: child.stdout }).on('line', line => { this.onLine(line) })
     child.once('error', error => { this.onExit(null, null, (error as NodeJS.ErrnoException).code ?? 'EUNKNOWN', error.message) })
     child.once('close', (code, signalName) => { this.onExit(code, signalName) })
+    // The signal bounds the start only: a host stop closes a started session itself, with its grace, so a running turn is not cut.
     const aborted = () => { void this.close({ graceMs: 0 }) }
     if (signal.aborted) aborted(); else signal.addEventListener('abort', aborted, { once: true })
     try {
       const response = await this.control({ subtype: 'initialize' }, timeoutMs)
       if (this.closing) throw new Error(`session ${this.key} was closed while starting`)
-      this.state = 'idle'
+      this.settle()
       this.rearm()
       this.announced = true
       const info = response as { claude_code_version?: string; models?: unknown } | undefined
@@ -112,7 +127,7 @@ class CliSession implements SessionHandle {
       child.kill('SIGKILL')
       await this.exited
       throw error
-    }
+    } finally { signal.removeEventListener('abort', aborted) }
   }
   async send(message: OutboundMessage): Promise<void> {
     if (this.state === 'starting' || this.closing) throw new Error(`session ${this.key} is ${this.status()}`)
@@ -143,6 +158,7 @@ class CliSession implements SessionHandle {
     const info = this.tasks.get(taskId)
     if (ok && info) {
       this.tasks.delete(taskId)
+      this.stopped.add(taskId)
       this.owner.emit({ type: 'task', key: this.key, taskId, status: 'stopped', info })
     }
     return ok
@@ -231,7 +247,8 @@ class CliSession implements SessionHandle {
           message: `the CLI reports apiKeySource "${signal.apiKeySource}", not "none": it would not use the subscription login` })
         return
       case 'usage-rejected':
-        this.terminate({ class: 'budget-hold', code: 'usage_limit', message: signal.resetsAt ? `usage limit reached until ${signal.resetsAt}` : 'usage limit reached' })
+        this.terminate({ class: 'budget-hold', code: 'usage_limit', message: signal.resetsAt ? `usage limit reached until ${signal.resetsAt}` : 'usage limit reached',
+          ...signal.resetsAt ? { resetsAt: signal.resetsAt } : {} })
         return
       case 'settled':
         this.outstanding.delete(signal.uuid)
@@ -246,7 +263,11 @@ class CliSession implements SessionHandle {
         break
       case 'task':
         if (signal.status === 'started' && signal.info) this.tasks.set(signal.taskId, signal.info)
-        else this.tasks.delete(signal.taskId)
+        else {
+          // The end of a task `stopTask` already reported, which the CLI announces too (before or after its answer).
+          if (this.stopped.delete(signal.taskId)) return
+          this.tasks.delete(signal.taskId)
+        }
         break
       case 'turn-ended':
         for (const uuid of signal.result.consumed) this.outstanding.delete(uuid)
@@ -307,6 +328,7 @@ export class CliBackend implements ClaudeBackend {
   readonly schedule: (run: () => void, ms: number) => () => void
   private readonly runDir: string
   private readonly configDir: string
+  private readonly configEnv: Record<string, string>
   private readonly hookCommand: readonly string[]
   private readonly sessions = new Map<SessionKey, CliSession>()
   private readonly opening = new Map<SessionKey, Promise<CliSession>>()
@@ -323,7 +345,10 @@ export class CliBackend implements ClaudeBackend {
     this.idleTtlMs = options.idleTtlMs ?? DEFAULT_IDLE_TTL_MS
     this.schedule = options.schedule ?? ((run, ms) => { const timer = setTimeout(run, ms); timer.unref(); return () => { clearTimeout(timer) } })
     this.runDir = join(options.stateDir, 'run')
-    this.configDir = options.claudeConfigDir ?? process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), '.claude')
+    const configured = options.claudeConfigDir ?? process.env.CLAUDE_CONFIG_DIR
+    this.configDir = configured ?? join(homedir(), '.claude')
+    // A child must keep its login and transcripts in the directory this backend reads them from.
+    this.configEnv = configured === undefined ? {} : { CLAUDE_CONFIG_DIR: configured }
     this.hookCommand = options.hookCommand ?? [process.execPath, fileURLToPath(new URL('./hook-bash.js', import.meta.url))]
   }
   async open(spec: SessionSpec, tools: HostTool[], signal: AbortSignal): Promise<SessionHandle> {
@@ -362,7 +387,10 @@ export class CliBackend implements ClaudeBackend {
   emit(event: BackendEvent): void { for (const listener of [...this.listeners]) listener(event) }
   /** @internal */
   record(sessionId: string, entry: Omit<TranscriptEntry, 'at'>): void {
-    this.transcripts.set(sessionId, [...this.transcripts.get(sessionId) ?? [], { ...entry, at: this.now().toISOString() }])
+    let entries = this.transcripts.get(sessionId)
+    if (!entries) { entries = []; this.transcripts.set(sessionId, entries) }
+    entries.push({ ...entry, at: this.now().toISOString() })
+    if (entries.length > TRANSCRIPT_MEMORY) entries.splice(0, entries.length - TRANSCRIPT_MEMORY)
   }
   /** @internal */
   setModels(list: unknown): void {
@@ -380,7 +408,7 @@ export class CliBackend implements ClaudeBackend {
     this.mcp.unregister(key)
   }
   private async start(spec: SessionSpec, tools: HostTool[], signal: AbortSignal): Promise<CliSession> {
-    const env = { ...spec.env, ...profileEnv(spec.profile) }
+    const env = { ...spec.env, ...profileEnv(spec.profile), ...this.configEnv }
     const leaked = FORBIDDEN_ENV.filter(name => name in env)
     if (leaked.length) throw new Error(`the child environment must not contain ${leaked.join(', ')}`)
     await this.mcp.start()
@@ -394,7 +422,9 @@ export class CliBackend implements ClaudeBackend {
     try {
       await Promise.all([
         writeFile(files.mcp, JSON.stringify({ mcpServers: { [MCP_SERVER]: { type: 'http', url: registration.url, alwaysLoad: true } } }), { mode: 0o600 }),
-        writeFile(files.settings, JSON.stringify(isolationSettings({ hookCommand: this.hookCommandLine(spec), denyPaths: [...this.options.secretPaths ?? [], this.runDir] })), { mode: 0o600 }),
+        writeFile(files.settings, JSON.stringify(isolationSettings({ hookCommand: this.hookCommandLine(spec), cwd: spec.cwd, stateDir: this.options.stateDir,
+          claudeConfigDir: this.configDir, denyRead: [...this.options.secretPaths ?? [], this.runDir], denyWrite: this.options.protectedPaths ?? [],
+          ...this.options.allowedDomains ? { allowedDomains: this.options.allowedDomains } : {} })), { mode: 0o600 }),
         writeFile(files.prompt, spec.systemPrompt.text, { mode: 0o600 }),
         this.writeSkillsPlugin(pluginDir, spec.skillsDir),
       ])

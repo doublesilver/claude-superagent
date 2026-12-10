@@ -9,10 +9,10 @@ import type { HealthEntry } from '../infra/health.ts'
 import { KV } from '../kv.ts'
 import { policyVersion } from '../policy.ts'
 import { SessionDelivery, promptedUuid } from './delivery.ts'
-import type { Effects } from './effects.ts'
+import { Later, type Effects } from './effects.ts'
 import type { Variable } from './execution-environment.ts'
 import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
-import { RetryHealth } from './retry-health.ts'
+import { BudgetHold, RetryHealth } from './retry-health.ts'
 import { resolveRoleModel } from './role-models.ts'
 import { bundledSkills } from './skill-files.ts'
 import type { Store } from './store.ts'
@@ -63,11 +63,15 @@ export class Sessions {
   private readonly known = new Map<string, Known>()
   private readonly starting = new Map<string, Promise<SessionHandle>>()
   private unsubscribe: (() => void) | undefined
+  private unhold: (() => void) | undefined
+  /** The hold on all Claude work while the subscription's usage limit is reached; a session that ends on the limit starts it. */
+  readonly hold = new BudgetHold()
   /** Registers ordered `relay` and `notice` effect handlers that deliver to the main session. */
   constructor(private readonly host: SessionsHost) {
     this.deliveries = new SessionDelivery(host.backend, host.store)
-    // Deliver relays and notices to the main session in the order they were queued.
-    host.effects.handle('relay', ({ text }, requestId) => this.prompt(host.masterId, requestId, text, 'steer'), { ordered: true })
+    // Deliver relays and notices to the main session in the order they were queued; relays wait out a usage limit hold.
+    host.effects.handle('relay', ({ text }, requestId) => this.prompt(host.masterId, requestId, text, 'steer'),
+      { ordered: true, limit: () => this.hold.active() ? 0 : 1 })
     host.effects.handle('notice', ({ value, summary }, name) => this.inject(name, value, summary), { ordered: true })
   }
   /** Subscribes to backend events so session ids and usage are recorded and model API retries are reflected in health. Call once at startup. */
@@ -78,7 +82,15 @@ export class Sessions {
       if (event.type === 'started') store.set(KV.sessions.claude(event.key), event.sessionId)
       else if (event.type === 'turn-ended') store.set(KV.sessions.usage(event.key), { costUsd: event.result.costUsd, modelUsage: event.result.modelUsage, at: new Date().toISOString() })
       this.retryHealth.observe(event)
+      if (event.type === 'exited' && event.error?.class === 'budget-hold') this.hold.start(event.error.resetsAt)
       if (event.type === 'api-retry' || event.type === 'assistant-text' || event.type === 'turn-started' || event.type === 'turn-ended' || event.type === 'exited') this.updateModelHealth()
+    })
+    this.unhold?.()
+    this.unhold = this.hold.onChange(ended => {
+      this.updateModelHealth()
+      // The limit may have ended the main Session's turn too, and held what was relayed to it meanwhile, so it is woken.
+      if (ended) this.relay(`usage-limit-reset:${ended}`, `The subscription usage limit that held all work until ${ended} has reset. `
+        + 'Launches, Input deliveries and relays go on again, and the workers it stopped continue. Pick up anything it cut short.')
     })
   }
   /**
@@ -112,7 +124,9 @@ export class Sessions {
     const skillsDir = this.writeSkills(version)
     this.bind(id, version.revision)
     const profile = role === 'worker' ? withBlockedCommands(profileFor(role), settings.executor.blockedCommands) : profileFor(role)
-    const spec: SessionSpec = { key: id, role, cwd: cwd || this.host.stateDir, title, model: selection.model, ...selection.effort ? { effort: selection.effort } : {},
+    // Never fall back to the state directory: a session may write its working directory.
+    if (!cwd) throw new Error(`No working directory for session ${id}`)
+    const spec: SessionSpec = { key: id, role, cwd, title, model: selection.model, ...selection.effort ? { effort: selection.effort } : {},
       systemPrompt: { mode: roleOptions(role).systemPromptMode, text: this.systemPrompt(version, role, ticket), revision: version.revision },
       skillsDir, env: { ...this.host.env(role, ticket), ...profileEnv(profile) }, profile }
     const handle = await backend.open(spec, this.host.tools(id, ticket).map(tool => this.hostTool(tool, ticket?.id)), this.host.lifetime)
@@ -130,6 +144,8 @@ export class Sessions {
    */
   async prompt(sessionId: string, requestId: string, text: string, mode: 'queue' | 'steer' | { inject: string }, authorize?: () => void,
     accepted?: () => void): Promise<void> {
+    // A session started now would only hit the usage limit again.
+    if (this.hold.active()) throw new Later(`The usage limit holds Claude work until ${this.hold.endsAt()}`)
     await this.deliveries.send({ key: sessionId, open: () => this.reach(sessionId, typeof mode === 'object') }, requestId, text, mode, this.host.lifetime,
       authorize, accepted)
   }
@@ -194,6 +210,12 @@ export class Sessions {
     return retry ? { model_retry: retry } : {}
   }
   private updateModelHealth(): void {
+    const held = this.hold.endsAt()
+    if (held) {
+      this.host.health.set({ state: 'error', detail: `The subscription usage limit was reached: launches, Input deliveries and relays wait until it resets at ${held}`,
+        at: new Date().toISOString() })
+      return
+    }
     const retries = this.retryHealth.list()
     this.host.health.set(retries.length
       ? { state: 'error', detail: retries.slice(0, 5).map(item => `${item.sessionId}: the model API is failing (${item.reason}); retried ${item.attempts} times, waiting since ${item.since}; the model and retry policy are unchanged`).join('; ') + (retries.length > 5 ? `; ${retries.length - 5} more sessions` : ''), at: retries.at(-1)!.lastAt }
@@ -244,6 +266,9 @@ export class Sessions {
   dispose(): void {
     this.unsubscribe?.()
     this.unsubscribe = undefined
+    this.unhold?.()
+    this.unhold = undefined
+    this.hold.dispose()
     this.deliveries.dispose()
   }
 }

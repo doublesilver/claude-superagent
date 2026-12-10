@@ -1,7 +1,7 @@
 /** The machine limits of the configuration file as the panel's Deployment page edits them (`GET`/`PUT deployment`). */
 import { createHash } from 'node:crypto'
-import { readFileSync, renameSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
+import { basename, dirname, join } from 'node:path'
 import { z } from 'zod'
 import { parseConfig } from '../config.ts'
 
@@ -11,6 +11,8 @@ export const DeploymentSave = z.strictObject({
   revision: z.number().int().nonnegative(),
   limits: z.strictObject(Object.fromEntries(KEYS.map(key => [key, z.number().nullable().optional()])) as Record<typeof KEYS[number], z.ZodOptional<z.ZodNullable<z.ZodNumber>>>),
 })
+/** A save the configuration would reject, which the request is at fault for (400), unlike a file the host cannot write. */
+export class InvalidDeployment extends Error {}
 /** What the panel reads: whether the host may write, the file's revision, and the limits the file sets (not the defaults). */
 export interface DeploymentView { revision: number; writable: boolean; limits: Record<string, number> }
 
@@ -48,9 +50,21 @@ export function saveDeployment(file: string | undefined, save: z.infer<typeof De
     else if (change !== undefined) limits[key] = change
   }
   const next = { ...value, limits }
-  parseConfig(next)
-  const temporary = join(dirname(file), `.${process.pid}.${Date.now()}.config.tmp`)
+  try { parseConfig(next) } catch (error) { throw new InvalidDeployment(error instanceof Error ? error.message : String(error)) }
+  const target = realTarget(file)
+  const temporary = join(dirname(target), `.${process.pid}.${Date.now()}.config.tmp`)
   writeFileSync(temporary, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 })
-  renameSync(temporary, file)
+  renameSync(temporary, target)
   return true
+}
+/**
+ * The file a save replaces: where `file` resolves to, so a symlinked configuration keeps its link and the rename stays in the target's
+ * directory; a new file goes into the resolved directory, which must exist.
+ */
+function realTarget(file: string): string {
+  try { return realpathSync(file) } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
+  try { return join(realpathSync(dirname(file)), basename(file)) } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new Error(`The configuration file cannot be saved: its directory ${dirname(file)} does not exist`)
+    throw error
+  }
 }

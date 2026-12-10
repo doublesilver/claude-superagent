@@ -204,7 +204,8 @@ export class FakeBackend implements ClaudeBackend {
     this.sessions.set(spec.key, session)
     this.transcripts.set(session.sessionId, this.transcripts.get(session.sessionId) ?? [])
     session.start()
-    signal.addEventListener('abort', () => { void session.close() }, { once: true })
+    // As in the real backends, the signal bounds the start only: a session already open is its owner's to close.
+    if (signal.aborted) void session.close()
     return session
   }
   get(key: SessionKey): SessionHandle | undefined { return this.sessions.get(key) }

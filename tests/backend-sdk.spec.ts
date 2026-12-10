@@ -1,5 +1,6 @@
 /** Runs the shared backend contract against SdkBackend with a scripted stand-in for the SDK's `query`, and checks the options it passes. */
 import { randomUUID } from 'node:crypto'
+import { getEventListeners } from 'node:events'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { describe, expect, it } from 'vitest'
@@ -282,6 +283,58 @@ describe('SdkBackend messages and results', () => {
     const results = events.flatMap(event => event.type === 'turn-ended' ? [event.result] : [])
     expect(results[0]).toMatchObject({ subtype: 'success', isError: false, costUsd: 0.25, numTurns: 3, permissionDenials: 2, modelUsage: { sonnet: { inputTokens: 5 } } })
     expect(results[1]).toMatchObject({ subtype: 'error_during_execution', isError: true, errors: ['boom'] })
+  })
+  it('goes idle after a result that names no consumed messages, keeping only a message queued for the next turn', async () => {
+    const silent: SdkQuery = { [Symbol.asyncIterator]: () => ({ next: () => new Promise<IteratorResult<SDKMessage>>(() => {}) }),
+      interrupt: async () => undefined, stopTask: async () => {}, close: () => {} }
+    const backend = new SdkBackend({ query: () => silent, sessionInfo: async () => undefined })
+    const handle = await backend.open(specFor(KEY), [], new AbortController().signal)
+    const result = (id: string) => asMessage({ type: 'result', subtype: 'success', is_error: false, result: id, total_cost_usd: 0, modelUsage: {}, num_turns: 1,
+      permission_denials: [], usage: {}, duration_ms: 0, duration_api_ms: 0, stop_reason: null, ...common(id) })
+    await send(handle, 'a', 'queue')
+    await send(handle, 'b', 'queue')
+    backend.feed(KEY, result('first'))
+    // 'b' went in with priority later while the first turn ran, so the turn that follows takes it.
+    expect(handle.status()).toBe('running')
+    backend.feed(KEY, result('second'))
+    expect(handle.status()).toBe('idle')
+    await expect(handle.whenIdle()).resolves.toBeUndefined()
+  })
+  it('ends the session as a budget hold on a rejected rate_limit_event, with the reset time, and carries a failed result\'s assistant error and status', async () => {
+    let closed = 0
+    const silent: SdkQuery = { [Symbol.asyncIterator]: () => ({ next: () => new Promise<IteratorResult<SDKMessage>>(() => {}) }),
+      interrupt: async () => undefined, stopTask: async () => {}, close: () => { closed++ } }
+    const backend = new SdkBackend({ query: () => silent, sessionInfo: async () => undefined })
+    const events: Parameters<Parameters<typeof backend.on>[0]>[0][] = []
+    backend.on(event => { events.push(event) })
+    const handle = await backend.open(specFor(KEY), [], new AbortController().signal)
+    await send(handle, 'a', 'queue')
+    backend.feed(KEY, asMessage({ type: 'assistant', parent_tool_use_id: null, error: 'rate_limit', message: { content: [{ type: 'text', text: 'API Error: Rate limited' }] }, ...common('s') }))
+    backend.feed(KEY, asMessage({ type: 'result', subtype: 'success', is_error: true, result: 'API Error: Rate limited', api_error_status: 429, total_cost_usd: 0,
+      modelUsage: {}, num_turns: 1, permission_denials: [], usage: {}, ...common('s') }))
+    expect(events.find(event => event.type === 'turn-ended')).toMatchObject({ result: { assistantError: 'rate_limit', status: 429 } })
+    backend.feed(KEY, asMessage({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed' }, ...common('s') }))
+    expect(handle.status()).toBe('idle')
+    backend.feed(KEY, asMessage({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt: 1797213600 }, ...common('s') }))
+    expect(handle.status()).toBe('closed')
+    expect(closed).toBe(1)
+    expect(events.at(-1)).toMatchObject({ type: 'exited', key: KEY, error: { class: 'budget-hold', code: 'usage_limit', resetsAt: '2026-12-14T02:00:00.000Z' } })
+  })
+  it('ties the signal to the start only: aborting it later closes nothing and leaves no listener', async () => {
+    const sdk = new FakeSdk()
+    const backend = sdk.backend()
+    const lifetime = new AbortController()
+    for (let round = 0; round < 5; round++) {
+      const handle = await backend.open(specFor(KEY), [], lifetime.signal)
+      if (round < 4) await handle.close({ graceMs: 0 })
+    }
+    expect(getEventListeners(lifetime.signal, 'abort')).toHaveLength(0)
+    lifetime.abort()
+    expect(backend.get(KEY)?.status()).toBe('idle')
+    const aborted = new AbortController()
+    aborted.abort()
+    const late = await backend.open(specFor('worker-late'), [], aborted.signal)
+    expect(late.status()).toBe('closed')
   })
   it('does not treat a background task of a subagent or an ambient task as the session\'s own', async () => {
     const sdk = new FakeSdk()

@@ -1,11 +1,12 @@
 /** CliBackend against fake-claude (a replaying stand-in for `claude -p`), the stream-json translator on recorded frames, and the Bash hook. */
 import { spawn, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { getEventListeners } from 'node:events'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
-import { CliBackend, type CliBackendOptions } from '../src/backend/cli.ts'
+import { CliBackend, TRANSCRIPT_MEMORY, type CliBackendOptions } from '../src/backend/cli.ts'
 import { classify } from '../src/backend/errors.ts'
 import type { TurnScript } from '../src/backend/fake.ts'
 import { decideBash, hookOutput, parseHookArgs } from '../src/backend/hook-bash.ts'
@@ -125,8 +126,12 @@ describe('CliBackend process setup', () => {
     expect(statSync(settingsPath).mode & 0o777).toBe(0o600)
     const settings = json(settingsPath)
     expect(settings.sandbox).toMatchObject({ enabled: true, failIfUnavailable: true, allowUnsandboxedCommands: false })
-    expect(settings.sandbox.filesystem.denyRead).toEqual([SECRET_PATH, h.run])
-    expect(settings.permissions.deny).toEqual([`Read(/${SECRET_PATH})`, `Read(/${SECRET_PATH}/**)`, `Read(/${h.run})`, `Read(/${h.run}/**)`])
+    expect(settings.sandbox.filesystem.denyRead).toEqual(expect.arrayContaining([SECRET_PATH, h.run]))
+    expect(settings.permissions.deny).toEqual(expect.arrayContaining([`Read(/${SECRET_PATH})`, `Read(/${SECRET_PATH}/**)`, `Read(/${h.run})`, `Read(/${h.run}/**)`]))
+    // The file tools write only in the session's directory; this one works outside the state directory, which is closed to writes (C1, H1).
+    expect(settings.permissions.blockWritesOutsideWorkingDirectories).toBe(true)
+    expect(settings.sandbox.filesystem.denyWrite).toContain(join(h.dir, 'state'))
+    expect(settings.sandbox.network.allowedDomains).toContain('github.com')
     const hook = settings.hooks.PreToolUse[0]
     expect(hook.matcher).toBe('Bash')
     expect(hook.hooks[0].command).toBe("'/opt/hook dir/node' hook-bash.js --cap-ms 5000")
@@ -162,9 +167,10 @@ describe('CliBackend process setup', () => {
     try {
       await h.backend.open({ ...specFor(), env: { PATH: '/usr/bin', HOME: '/h' } }, [], new AbortController().signal)
       const env = invocation(h.run).env
-      expect(env).toMatchObject({ PATH: '/usr/bin', HOME: '/h', BASH_DEFAULT_TIMEOUT_MS: '5000' })
+      // The configured Claude config directory goes along, so the child writes its transcripts where the backend reads them.
+      expect(env).toMatchObject({ PATH: '/usr/bin', HOME: '/h', BASH_DEFAULT_TIMEOUT_MS: '5000', CLAUDE_CONFIG_DIR: join(h.dir, 'config') })
       // the OS may add a few of its own (macOS adds __CF_USER_TEXT_ENCODING); nothing of this test process's environment may be in there
-      expect(Object.keys(env).filter(name => !name.startsWith('__') && !['PATH', 'HOME', 'BASH_DEFAULT_TIMEOUT_MS', 'PWD'].includes(name))).toEqual([])
+      expect(Object.keys(env).filter(name => !name.startsWith('__') && !['PATH', 'HOME', 'BASH_DEFAULT_TIMEOUT_MS', 'PWD', 'CLAUDE_CONFIG_DIR'].includes(name))).toEqual([])
     } finally { if (previous === undefined) delete process.env.ANTHROPIC_API_KEY; else process.env.ANTHROPIC_API_KEY = previous }
     for (const name of ['ANTHROPIC_API_KEY', 'GH_TOKEN', 'GITHUB_TOKEN']) {
       await expect(h.backend.open({ ...specFor(`worker-${name}`), env: { [name]: 'x' } }, [], new AbortController().signal)).rejects.toThrow(name)
@@ -193,7 +199,8 @@ describe('CliBackend failure signals', () => {
     const h = harnessFor()
     const { events, idle } = await turn(h, { rateLimit: 'rejected', text: 'x' })
     await expect(idle).rejects.toThrow()
-    expect(events.at(-1)).toMatchObject({ type: 'exited', error: { class: 'budget-hold', code: 'usage_limit', message: expect.stringContaining('until 2026-12-14') } })
+    expect(events.at(-1)).toMatchObject({ type: 'exited', error: { class: 'budget-hold', code: 'usage_limit', message: expect.stringContaining('until 2026-12-14'),
+      resetsAt: expect.stringMatching(/^2026-12-14T/) } })
     await h.cleanup()
   })
   it('reports the assistant error of a failed result and does not retry an interrupted turn', async () => {
@@ -238,6 +245,88 @@ describe('CliBackend failure signals', () => {
     expect(handle.status()).toBe('idle')
     await sleep(20)
     expect(await handle.stopTask('bg')).toBe(false)
+    await h.cleanup()
+  })
+})
+
+describe('CliBackend session lifetime', () => {
+  it('ties the signal to the start only: aborting it later neither cuts a running turn nor keeps a listener', async () => {
+    const h = harnessFor()
+    const gate = deferred()
+    h.script(KEY, [{ gate: gate.promise, text: 'done' }])
+    const start = new AbortController()
+    const handle = await h.backend.open(specFor(), [], start.signal)
+    expect(getEventListeners(start.signal, 'abort')).toHaveLength(0)
+    await handle.send(text('a'))
+    start.abort()
+    await sleep(50)
+    expect(handle.status()).toBe('running')
+    gate.resolve()
+    await handle.whenIdle()
+    expect(handle.lastAssistantText()).toBe('done')
+    await h.cleanup()
+  })
+  it('does not pile up abort listeners on a shared signal across reopens', async () => {
+    const h = harnessFor()
+    const lifetime = new AbortController()
+    for (let round = 0; round < 5; round++) {
+      const handle = await h.backend.open(specFor(), [], lifetime.signal)
+      await handle.close({ graceMs: 0 })
+    }
+    expect(getEventListeners(lifetime.signal, 'abort')).toHaveLength(0)
+    await h.cleanup()
+  })
+  it('still closes a session whose signal aborts while it starts', async () => {
+    const h = harnessFor()
+    const start = new AbortController()
+    const opening = h.backend.open(specFor(), [], start.signal)
+    await waitUntil(() => h.backend.get(KEY) !== undefined)
+    start.abort()
+    await expect(opening).rejects.toThrow()
+    expect(h.backend.get(KEY)).toBeUndefined()
+    await h.cleanup()
+  })
+  it('resolves a whenIdle asked while the process starts, once it answered', async () => {
+    const h = harnessFor()
+    const opening = h.backend.open(specFor(), [], new AbortController().signal)
+    await waitUntil(() => h.backend.get(KEY) !== undefined)
+    const starting = h.backend.get(KEY)!
+    expect(starting.status()).toBe('starting')
+    const idle = starting.whenIdle().then(() => 'idle')
+    await opening
+    expect(await Promise.race([idle, sleep(1000).then(() => 'hung')])).toBe('idle')
+    await h.cleanup()
+  })
+  it('keeps a bounded transcript in memory, the newest entries last', async () => {
+    const h = harnessFor()
+    const id = sessionUuid('worker-long')
+    for (let index = 0; index < TRANSCRIPT_MEMORY + 50; index++) h.backend.record(id, { role: 'user', text: `m${index}` })
+    const entries = await h.backend.transcript(id, 0, 10 * TRANSCRIPT_MEMORY)
+    expect(entries).toHaveLength(TRANSCRIPT_MEMORY)
+    expect(entries[0]!.text).toBe('m50')
+    expect(entries.at(-1)!.text).toBe(`m${TRANSCRIPT_MEMORY + 49}`)
+    await h.cleanup()
+  })
+  it('reports a stopped task once even when the CLI answers the stop before it announces the end', async () => {
+    const h = harnessFor()
+    h.script(KEY, [{ tasks: [{ id: 'bg', afterTurn: true }] }])
+    const handle = await h.backend.open({ ...specFor(), env: { FAKE_STOP_ANSWER_FIRST: '1' } }, [], new AbortController().signal)
+    await handle.send(text('a'))
+    await handle.whenIdle()
+    const events: BackendEvent[] = []
+    h.backend.on(event => { events.push(event) })
+    expect(await handle.stopTask('bg')).toBe(true)
+    await waitUntil(() => readFileSync(join(h.run, `${KEY}.trace.log`), 'utf8').includes('"task_notification"'))
+    await sleep(30)
+    expect(events.filter(event => event.type === 'task' && event.taskId === 'bg')).toEqual([expect.objectContaining({ status: 'stopped' })])
+    await h.cleanup()
+  })
+  it('gives keys that sanitise to the same name their own run files', async () => {
+    const h = harnessFor()
+    await h.backend.open({ ...specFor('worker-a_b'), systemPrompt: { mode: 'append', text: 'one', revision: 1 } }, [], new AbortController().signal)
+    await h.backend.open({ ...specFor('worker-a/b'), systemPrompt: { mode: 'append', text: 'two', revision: 1 } }, [], new AbortController().signal)
+    const prompts = readdirSync(h.run).filter(name => name.endsWith('.prompt.md')).map(name => readFileSync(join(h.run, name), 'utf8')).sort()
+    expect(prompts).toEqual(['one', 'two'])
     await h.cleanup()
   })
 })
@@ -372,6 +461,16 @@ describe('StreamTranslator on recorded frames (tests/fixtures/claude-recordings)
     const ended = out.flatMap(signal => signal.type === 'turn-ended' ? [signal.result] : [])
     expect(ended[1]).toMatchObject({ text: 'BG-DONE', consumed: [] })
   })
+  it('carries the assistant error and the API status of a failed result, which the host counts rate_limit retries by', () => {
+    const translator = new StreamTranslator('k', new Set())
+    translator.translate({ type: 'assistant', parent_tool_use_id: null, error: 'rate_limit', message: { content: [{ type: 'text', text: 'API Error: Rate limited' }] } })
+    const out = translator.translate({ type: 'result', subtype: 'success', is_error: true, num_turns: 1, result: 'API Error: Rate limited', api_error_status: 429,
+      total_cost_usd: 0, user_message_uuids: [] })
+    const result = out.flatMap(signal => signal.type === 'turn-ended' ? [signal.result] : [])[0]
+    expect(result).toMatchObject({ assistantError: 'rate_limit', status: 429, error: { class: 'transient', status: 429 } })
+    const ok = new StreamTranslator('k', new Set()).translate({ type: 'result', subtype: 'success', is_error: false, num_turns: 1, result: 'x', api_error_status: null })
+    expect(ok.flatMap(signal => signal.type === 'turn-ended' ? [signal.result] : [])[0]).not.toHaveProperty('assistantError')
+  })
   it('turns api_retry and a rejected rate_limit_event into signals and ignores noise', () => {
     const translator = new StreamTranslator('k', new Set())
     expect(translator.translate({ type: 'system', subtype: 'api_retry', attempt: 2, max_retries: 3, retry_delay_ms: 500, error_status: 529, error: 'overloaded' }))
@@ -392,6 +491,11 @@ describe('Bash hook', () => {
     expect(decideBash(event({ command: 'make' }), worker)).toEqual({ action: 'allow', input: { command: 'make', timeout: 5000 } })
     expect(decideBash(event({ command: 'make', timeout: 60000, description: 'd' }), worker)).toEqual({ action: 'allow', input: { command: 'make', timeout: 5000, description: 'd' } })
     expect(decideBash(event({ command: 'make', timeout: 2000 }), worker)).toEqual({ action: 'allow', input: { command: 'make', timeout: 2000 } })
+  })
+  it('leaves a background command alone: it does not hold the turn, so the foreground cap does not apply', () => {
+    expect(decideBash(event({ command: 'make', run_in_background: true }), worker)).toEqual({ action: 'pass' })
+    expect(decideBash(event({ command: 'make', run_in_background: true, timeout: 600000 }), router)).toEqual({ action: 'pass' })
+    expect(decideBash(event({ command: 'sleep 9', run_in_background: true }), router).action).toBe('deny')
   })
   it('leaves other tools and unreadable events alone', () => {
     expect(decideBash(event({ file_path: '/x' }, 'Read'), router)).toEqual({ action: 'pass' })

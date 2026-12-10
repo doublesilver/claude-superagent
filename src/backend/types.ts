@@ -14,6 +14,8 @@ export interface BackendError {
   message: string
   code?: string
   status?: number | null
+  /** For a `budget-hold`: when the usage limit resets (ISO), where the signal said so. */
+  resetsAt?: string
 }
 
 /** Tools and limits a session runs under. */
@@ -71,6 +73,10 @@ export interface TurnResult {
   errors?: string[]
   /** The classified failure of a turn that ended in error (see `toBackendError`); `errors` keeps the raw messages. */
   error?: BackendError
+  /** The assistant message's `error` code (`rate_limit`, `overloaded`, …), which tells repeated rate limits apart for the budget hold. */
+  assistantError?: string
+  /** The HTTP status of the model API call that failed the turn (`api_error_status`). */
+  status?: number
   costUsd: number
   modelUsage: unknown
   numTurns: number

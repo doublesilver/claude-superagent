@@ -75,7 +75,7 @@ export interface ExecutorHost {
   readonly machine: Pick<Machine, 'stateDir'>
   readonly lifetime: AbortSignal
   /** Session manager for worker sessions and for relaying worker reports to the main Session. */
-  readonly sessions: Pick<Sessions, 'ensure' | 'prompt' | 'promptedId' | 'sentByHost' | 'relay' | 'holds'>
+  readonly sessions: Pick<Sessions, 'ensure' | 'prompt' | 'promptedId' | 'sentByHost' | 'relay' | 'holds' | 'hold'>
   closing(): boolean
   /** Whether processing is paused, which holds launches and input deliveries. */
   paused(): boolean
@@ -216,6 +216,10 @@ export class ClaudeExecutor implements Executor {
   private readonly transient = new Map<string, number>()
   /** Assignment IDs currently waiting on a transient-failure backoff timer before resuming their worker turn. */
   private readonly resuming = new Set<string>()
+  /** Assignments whose worker the usage limit stopped, mapped to their ticket, told to continue once the limit resets. */
+  private readonly held = new Map<string, string>()
+  /** Tickets whose worker's turn runs, so a process that ends outside a turn is told apart from one that cut a turn. */
+  private readonly turning = new Set<string>()
   /**
    * The looks at background work of workers that went idle, by ticket, which hold their slots; a look ends when its worker
    * runs again or its Assignment ends.
@@ -241,10 +245,10 @@ export class ClaudeExecutor implements Executor {
     this.slots = new WorkerSlots(() => host.store.tickets.open().filter(ticket => this.running(ticket)).map(ticket => ticket.id),
       () => host.store.settings().executor.maxWorkers)
     // Each launch reserves a worker slot so launches run concurrently while slots are free.
-    host.effects.handle('launch', payload => this.launchQueued(payload), { limit: () => host.paused() ? 0 : this.slots.launches(),
+    host.effects.handle('launch', payload => this.launchQueued(payload), { limit: () => this.holding() ? 0 : this.slots.launches(),
       retry: [5000, 300_000] })
     // Failed input deliveries are recorded on the ticket itself rather than reported through the `delivery` effect health entry (`quiet: true`).
-    host.effects.handle('delivery', payload => this.deliverQueued(payload.ticketId), { limit: () => host.paused() ? 0 : 4, quiet: true })
+    host.effects.handle('delivery', payload => this.deliverQueued(payload.ticketId), { limit: () => this.holding() ? 0 : 4, quiet: true })
   }
   /** Populates a newly accepted ticket's `execution` attributes (worktree name, workspace directory, and assignment text). */
   prepare(ticket: Ticket, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>): Ticket {
@@ -263,7 +267,10 @@ export class ClaudeExecutor implements Executor {
     const env = Object.fromEntries(this.host.environment(ticket).map(variable => [variable.key, variable.value]))
     // Enforce a timeout so a hung prepare command (such as on a credential prompt) fails the ticket instead of holding a worker slot indefinitely.
     const signal = AbortSignal.any([this.host.lifetime, AbortSignal.timeout(PREPARE_TIMEOUT_MS)])
-    if (command) await runAsWorker(this.host.subprocess, ['sh', '-c', command], dirname(directory), signal, env)
+    // The host's git here runs unsandboxed with `GIT_CONFIG_GLOBAL` set to the worker git configuration, so it runs no hook a config file
+    // names; `GIT_CONFIG_*` entries take precedence over every config file (git-config ENVIRONMENT).
+    if (command) await runAsWorker(this.host.subprocess, ['sh', '-c', command], dirname(directory), signal,
+      { ...env, GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null' })
       .catch(async (error: unknown) => {
         // Remove an empty directory left by a failed prepare command so a later retry does not treat it as already prepared.
         await rmdir(directory).catch(() => { /* Absent, or holding what the command wrote, which the output explains. */ })
@@ -348,6 +355,9 @@ export class ClaudeExecutor implements Executor {
       if (!current || !liveTicket(current) || runningAssignment(current)?.id !== assignment.id) throw new Error('The ticket ended or another Assignment took it over')
       // A stop of the worker's background work that started meanwhile ends with a cancel, which would drop the Input.
       if (this.stopping.has(ticket.id)) throw new Later('The worker\'s background work is stopping')
+      // A takeover or a usage limit hold that began while the Input was prepared holds it; releasing the takeover queues it again.
+      if (this.takenOver(ticket.id)) throw new Later('A person took the Session over')
+      if (this.host.sessions.hold.active()) throw new Later('The usage limit holds deliveries')
     }
     live()
     const trigger = input.kind === 'trigger' ? await this.triggerCard(ticket, input.triggerId, input.note) : undefined
@@ -473,6 +483,9 @@ export class ClaudeExecutor implements Executor {
     const current = () => {
       if (this.host.closing()) throw new Error('claude-superagent is stopping')
       if (this.host.paused()) throw new Later('Processing is paused')
+      if (this.host.sessions.hold.active()) throw new Later('The usage limit holds launches')
+      // Preparing can take minutes; a takeover meanwhile keeps the Assignment pending, and releasing it launches the Assignment.
+      if (this.takenOver(ticket.id)) throw new Later('A person took the Session over')
       const stored = this.host.store.tickets.get(ticket.id)
       return !!stored && liveTicket(stored) && latestAssignment(stored)?.id === assignment.id
     }
@@ -516,25 +529,35 @@ export class ClaudeExecutor implements Executor {
   /** Subscribes to the backend's events for worker sessions. Call once at startup. */
   install(): void {
     this.disposers.push(this.host.backend.on(event => { this.onEvent(event) }))
+    this.disposers.push(this.host.sessions.hold.onChange(ended => { if (ended) this.resumeHeld(ended) }))
   }
   private onEvent(event: BackendEvent): void {
     const ticketId = ticketOfSession(event.key)
     if (ticketId === undefined) return
-    if (event.type === 'turn-started') { this.settling.get(ticketId)?.abort(); return }
+    if (event.type === 'turn-started') { this.turning.add(ticketId); this.settling.get(ticketId)?.abort(); return }
     if (event.type === 'consumed') {
       if (event.uuids.some(uuid => !this.host.sessions.sentByHost(event.key, uuid))) this.personal.set(ticketId, now())
       this.consumed(ticketId, event.uuids); return
     }
+    if (event.type === 'turn-ended') this.turning.delete(ticketId)
+    const cut = event.type === 'exited' && this.turning.delete(ticketId)
     if (event.type !== 'turn-ended' && !(event.type === 'exited' && event.error)) return
     const ticket = this.host.store.tickets.get(ticketId)
     const assignment = ticket && runningAssignment(ticket)
     if (!ticket || !assignment || !liveTicket(ticket) || this.host.closing()) return
-    if (event.type === 'exited') { this.failure(ticket, assignment, event.error!.class, event.error!.message); return }
+    if (event.type === 'exited') {
+      // A process that ends outside a turn cut no work, and the next delivery resumes its Session: there is no turn to go on with.
+      if (event.error!.class === 'transient' && !cut) return
+      this.failure(ticket, assignment, event.error!.class, event.error!.message, event.error!.resetsAt)
+      return
+    }
     const { result } = event
     // A turn that failed goes on after its backoff, or fails the Ticket; either way the idle that follows looks afresh.
     if (result.isError || result.subtype.startsWith('error_')) {
       const message = [...result.errors ?? [], result.text ?? ''].join('\n').trim() || result.subtype
-      const verdict = classify({ kind: 'result', subtype: result.subtype, isError: true, message },
+      // The assistant error and status tell a rate limit apart, which turns into a budget hold once its retries are spent.
+      const verdict = classify({ kind: 'result', subtype: result.subtype, isError: true, message,
+        ...result.assistantError ? { assistantError: result.assistantError } : {}, ...result.status !== undefined ? { status: result.status } : {} },
         { rateLimitRetries: this.transient.get(assignment.id) ?? 0 })
       if (verdict) this.failure(ticket, assignment, verdict.class, message)
     }
@@ -545,9 +568,11 @@ export class ClaudeExecutor implements Executor {
     }
   }
   /** A failure of a worker's turn or process: retried when transient, held when it is a budget limit, otherwise the Ticket fails. */
-  private failure(ticket: Ticket, assignment: Assignment, kind: 'retrying' | 'transient' | 'budget-hold' | 'permanent', message: string): void {
-    // The backend retries by itself; a budget hold does not fail the Ticket, whose worker waits for the budget.
-    if (kind === 'retrying' || kind === 'budget-hold') return
+  private failure(ticket: Ticket, assignment: Assignment, kind: 'retrying' | 'transient' | 'budget-hold' | 'permanent', message: string,
+    resetsAt?: string): void {
+    // The backend retries by itself.
+    if (kind === 'retrying') return
+    if (kind === 'budget-hold') { this.holdBack(ticket, assignment, resetsAt); return }
     if (kind === 'transient' && this.retries(assignment.id, true)) { this.resumeAfter(ticket.id, assignment.id, message); return }
     this.transient.delete(assignment.id)
     void this.background(Promise.resolve().then(() => { this.failed(ticket.id, message) }))
@@ -605,13 +630,17 @@ export class ClaudeExecutor implements Executor {
   private resumeAfter(ticketId: string, assignmentId: string, error: unknown): void {
     const tries = this.transient.get(assignmentId)!
     const text = `Your last turn failed for a passing reason (${String(error).slice(0, 200)}). Continue the assignment where it stopped.`
+    this.goOn(ticketId, assignmentId, `retry:${assignmentId}:${tries}`, text, TRANSIENT_BACKOFF_MS * 2 ** (tries - 1))
+  }
+  /** Tells a worker whose turn a failure cut to continue, after `delayMs`, once processing runs and a wake slot is free. */
+  private goOn(ticketId: string, assignmentId: string, requestId: string, text: string, delayMs: number): void {
     this.resuming.add(assignmentId)
     const go = () => {
       if (this.host.closing()) return
       const ticket = this.host.store.tickets.get(ticketId)
       if (!ticket || !liveTicket(ticket) || runningAssignment(ticket)?.id !== assignmentId) { this.resuming.delete(assignmentId); return }
-      // Wait while processing is paused or no wake slot is free.
-      if (this.host.paused() || this.takenOver(ticketId)) { this.after(SLOT_WAIT_MS, go); return }
+      // Wait while processing is paused or held, or no wake slot is free.
+      if (this.holding() || this.takenOver(ticketId)) { this.after(SLOT_WAIT_MS, go); return }
       const sessionId = workerSessionId(ticketId)
       const waking = !this.running(ticket)
       try { if (waking) this.slots.reserve(ticketId, 'wake') } catch (failure) {
@@ -621,11 +650,34 @@ export class ClaudeExecutor implements Executor {
       // A session that exited with the failure starts again, resuming its conversation.
       const sent = Promise.resolve(this.host.backend.get(sessionId) ? undefined
         : this.host.sessions.ensure(sessionId, ticket.execution?.directory ?? '', ticket.title, 'worker'))
-        .then(() => this.host.sessions.prompt(sessionId, `retry:${assignmentId}:${tries}`, text, 'queue'))
+        .then(() => this.host.sessions.prompt(sessionId, requestId, text, 'queue'))
       void this.background(sent.finally(() => { if (waking) this.slots.free(ticketId); this.resuming.delete(assignmentId) })
-        .catch(failure => { this.failed(ticketId, String(failure)) }))
+        .catch(failure => {
+          // A pause, takeover or usage limit hold that began meanwhile holds the message; it goes once that ends.
+          if (failure instanceof Later) { this.resuming.add(assignmentId); this.after(SLOT_WAIT_MS, go) }
+          else this.failed(ticketId, String(failure))
+        }))
     }
-    this.after(TRANSIENT_BACKOFF_MS * 2 ** (tries - 1), go)
+    this.after(delayMs, go)
+  }
+  /** Whether launches, deliveries and continuations wait: processing is paused, or the usage limit holds all Claude work. */
+  private holding(): boolean { return this.host.paused() || this.host.sessions.hold.active() }
+  /**
+   * A worker the usage limit stopped (a budget hold) holds all Claude work until the limit resets, and is told to continue then; its
+   * Ticket does not fail. Its Assignment counts as resuming meanwhile, so the idle that may follow reports nothing.
+   */
+  private holdBack(ticket: Ticket, assignment: Assignment, resetsAt?: string): void {
+    this.host.sessions.hold.start(resetsAt)
+    this.held.set(assignment.id, ticket.id)
+    this.resuming.add(assignment.id)
+  }
+  /** Tells the workers the usage limit stopped to continue, once it reset at `ended`. */
+  private resumeHeld(ended: string): void {
+    const text = 'Your last turn was stopped because the subscription usage limit was reached. The limit has reset: continue the assignment where it stopped.'
+    for (const [assignmentId, ticketId] of [...this.held]) {
+      this.held.delete(assignmentId)
+      this.goOn(ticketId, assignmentId, `limit-reset:${assignmentId}:${ended}`, text, 0)
+    }
   }
   /** Schedules `then` to run after `ms` milliseconds unless `dispose()` is called first. */
   private after(ms: number, then: () => void): void {

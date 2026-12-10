@@ -2,6 +2,9 @@
  * The two session profiles that `cordis.patch.yml` configured for the earlier host (the worker and router presets), as typed data,
  * and the CLI isolation flags measured in the W0 spike (docs/evidence/w0-claude-flags.md; `W0 #n` below refers to its items).
  */
+import { readdirSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { mcpToolName } from './host-tools.ts'
 import type { Role, ToolProfile } from './types.ts'
 
@@ -13,13 +16,18 @@ export const NO_WAIT_MAX_TIMEOUT_MS = 30_000
 export const HOST_TOOLS_RULE = mcpToolName('*')
 
 const WORKER_BUILTIN = ['Bash', 'Read', 'Write', 'Edit', 'Glob', 'Grep', 'WebSearch', 'Skill', 'TodoWrite', 'Agent']
+/**
+ * `Write(*)`/`Edit(*)` pre-approve the tool only in the working directories, where the bare name would approve any path
+ * (permissions "Allow a file tool outside the working directories"); `isolationSettings` also turns on the write block those docs ask for.
+ */
+const WORKER_ALLOWED = WORKER_BUILTIN.map(name => name === 'Write' || name === 'Edit' ? `${name}(*)` : name)
 /** The router reads and routes but never edits (`tool-fs` with `write: false, edit: false`). */
 const ROUTER_BUILTIN = ['Bash', 'Read', 'Skill']
 
 /** Profile of a ticket's worker session. */
 export const WORKER_PROFILE: ToolProfile = {
   builtinTools: WORKER_BUILTIN,
-  allowedTools: [...WORKER_BUILTIN, HOST_TOOLS_RULE],
+  allowedTools: [...WORKER_ALLOWED, HOST_TOOLS_RULE],
   disallowedTools: [],
   permissionMode: 'dontAsk',
   bashForegroundCapMs: BASH_FOREGROUND_CAP_MS,
@@ -75,15 +83,106 @@ export const CLI_COMMON_ARGS: readonly string[] = ['-p', '--input-format', 'stre
 export const CLI_ISOLATION_ARGS: readonly string[] = ['--strict-mcp-config', '--setting-sources', '', '--permission-mode', 'dontAsk', '--permission-prompts', 'none']
 /** Permission rule that denies the Read tool (and Grep and Glob, W0 #7) for `path` and everything under it; `//` marks an absolute path. */
 export const readDenyRules = (path: string): string[] => [`Read(/${path})`, `Read(/${path.replace(/\/+$/, '')}/**)`]
+/** The same for every built-in tool that edits files (`Write` rules with a path do not match; permissions "What Read and Edit rules cover"). */
+export const editDenyRules = (path: string): string[] => [`Edit(/${path})`, `Edit(/${path.replace(/\/+$/, '')}/**)`]
+
 /**
- * The `--settings` file content: the PreToolUse hook, plus sandbox `denyRead` and permission `Read` deny rules for `denyPaths`.
- * W0 #7: either one alone leaks (Read deny misses `python3 open()`, sandbox misses the Read tool), and `allowUnsandboxedCommands: false` is required.
+ * Hosts sandboxed commands may reach: git and gh on GitHub, the npm, Yarn and PyPI registries, and the Feishu/Lark open API that
+ * lark-cli calls. Anything else is denied, because under `dontAsk` the sandbox denies a host outside the allowlist instead of asking.
  */
-export function isolationSettings(options: { hookCommand: string; denyPaths: readonly string[] }): Record<string, unknown> {
-  const denyPaths = [...new Set(options.denyPaths)]
+export const DEFAULT_ALLOWED_DOMAINS: readonly string[] = ['github.com', 'api.github.com', '*.githubusercontent.com', 'registry.npmjs.org', 'registry.yarnpkg.com',
+  'pypi.org', 'files.pythonhosted.org', 'open.feishu.cn', 'accounts.feishu.cn', 'open.larksuite.com', 'accounts.larksuite.com']
+/**
+ * Credentials under the home directory no session may read. The agent's own gh and lark-cli use separate directories
+ * (`GH_CONFIG_DIR`, `LARKSUITE_CLI_CONFIG_DIR`, docs/006), so the operator's defaults `~/.config/gh` and `~/.lark-cli` are denied.
+ */
+const HOME_SECRETS = ['.config/gh', '.lark-cli', '.ssh', '.aws', '.config/claude', '.gnupg', '.netrc', '.git-credentials']
+/** Files under the Claude Code configuration directory that would change how a later session starts, or run code outside the sandbox. */
+const CLAUDE_CONFIG_PROTECTED = ['settings.json', 'settings.local.json', 'hooks', 'plugins', 'skills', 'agents', 'commands', 'CLAUDE.md']
+/**
+ * Entries of the state directory a session needs to read: the shims on its PATH, the git configuration `GIT_CONFIG_GLOBAL` names
+ * (src/infra/environment.ts), and the skills and their plugin links (src/app/sessions.ts, src/backend/cli.ts). None holds a secret.
+ */
+const STATE_READABLE = ['worker-bin', 'worker-gitconfig', 'skills', 'plugins']
+/** State directory entries the host creates (or may create later), denied even before they exist. */
+const STATE_ENTRIES = ['orchestrator.sqlite', 'orchestrator.sqlite-wal', 'orchestrator.sqlite-shm', 'orchestrator.sqlite-journal', 'run', 'router-cwd', 'work', ...STATE_READABLE]
+
+/** Whether `path` is `dir` or lies under it. */
+const within = (path: string, dir: string): boolean => {
+  const rest = relative(dir, path)
+  return rest === '' || (!rest.startsWith('..') && !isAbsolute(rest))
+}
+/**
+ * `root` as the paths to deny so that everything under it is covered except `keep`: `[root]` when `keep` is outside it, else each entry
+ * (existing ones plus `extra` names at the top) with the directories on the way to `keep` opened up. A deny on a directory that holds
+ * `keep` would win over the session's own access, so none is returned.
+ */
+function allBut(root: string, keep: string, extra: readonly string[] = []): string[] {
+  if (!within(keep, root)) return [root]
+  if (keep === root) return []
+  let names: string[]
+  try { names = readdirSync(root) } catch { names = [] }
+  return [...new Set([...names, ...extra])].flatMap(name => {
+    const path = join(root, name)
+    return within(keep, path) ? allBut(path, keep) : [path]
+  })
+}
+
+/** Where a session runs and what besides the built-in defaults it must not read, write or reach. */
+export interface IsolationOptions {
+  /** The PreToolUse Bash hook command; the SDK backend passes its hook as a callback instead. */
+  hookCommand?: string
+  /** The session's own working directory: the only place its file tools may write, and its only readable part of the state directory. */
+  cwd: string
+  stateDir: string
+  /** Claude Code's configuration directory (`$CLAUDE_CONFIG_DIR` or `~/.claude`). */
+  claudeConfigDir: string
+  /** Default `os.homedir()`. */
+  home?: string
+  /** Further paths no session may read: the configuration file, `isolation.extraDenyPaths`, `<stateDir>/run`. */
+  denyRead?: readonly string[]
+  /** Further paths no session may write: the installation directory and the configuration file. */
+  denyWrite?: readonly string[]
+  /** Hosts sandboxed commands may reach; default `DEFAULT_ALLOWED_DOMAINS`. */
+  allowedDomains?: readonly string[]
+}
+/**
+ * The `--settings` content: the PreToolUse hook, the sandbox, and permission deny rules.
+ * W0 #7: sandbox `denyRead` and permission `Read` deny each leak alone (Read deny misses `python3 open()`, the sandbox misses the Read tool),
+ * and `allowUnsandboxedCommands: false` is required. Writes follow the same split: the sandbox covers only Bash, so the file tools get
+ * `permissions.blockWritesOutsideWorkingDirectories` (settings-reference; "doesn't limit shell commands") plus `Edit` deny rules.
+ */
+export function isolationSettings(options: IsolationOptions): Record<string, unknown> {
+  const home = options.home ?? homedir()
+  const cwd = resolve(options.cwd), stateDir = resolve(options.stateDir)
+  // The other tickets' worktrees sit beside this one under the execution root, which may lie outside the state directory; a root
+  // that holds the home or a temporary directory is left alone, as denying it would cut off the tools and scratch space there.
+  const parent = dirname(cwd)
+  const shared = [home, tmpdir(), '/tmp', '/private/tmp']
+  const areas = [stateDir, ...!within(parent, stateDir) && !shared.some(dir => within(dir, parent)) ? [parent] : []]
+  const fenced = areas.flatMap(area => allBut(area, cwd, area === stateDir ? STATE_ENTRIES : []))
+  const readable = new Set(STATE_READABLE.map(name => join(stateDir, name)))
+  const secrets = [...HOME_SECRETS.map(name => join(home, name)), join(options.claudeConfigDir, '.credentials*'), join(stateDir, 'run')]
+  const denyRead = [...new Set([...secrets, ...options.denyRead ?? []])]
+  const denyWrite = [...new Set([...fenced, ...options.denyWrite ?? [], join(home, 'Library', 'LaunchAgents'),
+    ...CLAUDE_CONFIG_PROTECTED.map(name => join(options.claudeConfigDir, name)), join(home, '.claude.json')])]
+  const readFence = fenced.filter(path => !readable.has(path))
   return {
-    hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: options.hookCommand }] }] },
-    sandbox: { enabled: true, failIfUnavailable: true, allowUnsandboxedCommands: false, filesystem: { denyRead: denyPaths } },
-    permissions: { deny: denyPaths.flatMap(readDenyRules) },
+    ...options.hookCommand ? { hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: options.hookCommand }] }] } } : {},
+    sandbox: {
+      enabled: true, failIfUnavailable: true, allowUnsandboxedCommands: false,
+      // sandboxing "denyRead/allowRead": where read rules overlap the narrower path applies, so the whole area is denied and the
+      // session's own directory and the shared entries re-opened; that also covers worktrees created after this session started.
+      filesystem: { denyRead: [...new Set([...areas, ...denyRead])], allowRead: [cwd, ...readable], denyWrite },
+      // No `allowLocalBinding`: off, sandboxed commands on macOS cannot connect to localhost, where the management API listens
+      // (settings-reference `sandbox.network.allowLocalBinding`).
+      network: { allowedDomains: [...options.allowedDomains ?? DEFAULT_ALLOWED_DOMAINS] },
+    },
+    permissions: {
+      blockWritesOutsideWorkingDirectories: true,
+      // Read deny rules cannot carve a directory back out of an absolute-path deny (permissions "`!` pattern" limits), so the Read
+      // tool gets the area's entries one by one: a worktree created after this session started is fenced only by the sandbox.
+      deny: [...[...readFence, ...denyRead].flatMap(readDenyRules), ...denyWrite.flatMap(editDenyRules)],
+    },
   }
 }

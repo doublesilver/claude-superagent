@@ -3,6 +3,7 @@ import { readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { z } from 'zod'
+import { DEFAULT_ALLOWED_DOMAINS } from './backend/profiles.ts'
 import { LIMITS } from './limits.ts'
 
 /** A value read on each use, so a changed configuration applies without a restart. */
@@ -10,6 +11,12 @@ export interface Volatile<T> { get(): T }
 
 const absolute = z.string().regex(/^\//, 'must be an absolute path')
 const range = (bounds: { min: number; max: number }) => z.number().int().min(bounds.min).max(bounds.max)
+/**
+ * A `sandbox.network.allowedDomains` entry: a host name or `*.` wildcard, optionally with `:port`. Loopback and local names are refused,
+ * as are IP literals and a bare `*`: the management API and the host's MCP server listen on 127.0.0.1, and a worker must not reach them.
+ */
+const domain = z.string().regex(/^(\*\.)?[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+(:\d{1,5})?$/, 'must be a host name or *.domain, with an optional :port')
+  .refine(value => !/^[\d.]+(:\d+)?$/.test(value) && !/(^|\.)localhost(:\d+)?$/i.test(value), 'must not be an IP address or a localhost name')
 /** Configuration file schema. Strict at every level so a misspelled or secret-shaped key is an error instead of being silently ignored. */
 export const ConfigSchema = z.strictObject({
   stateDir: absolute.default(join(homedir(), 'Library', 'Application Support', 'claude-superagent')),
@@ -25,6 +32,11 @@ export const ConfigSchema = z.strictObject({
     admissionContextTimeoutMs: range(LIMITS.admissionContextTimeoutMs).default(15000),
   }).prefault({}),
   sources: z.strictObject({ feishu: z.strictObject({ enabled: z.boolean().default(false) }).prefault({}) }).prefault({}),
+  /** What sessions may not read beyond the built-in secret locations, and which hosts their sandboxed commands may reach. Read at startup. */
+  isolation: z.strictObject({
+    extraDenyPaths: z.array(absolute).default([]),
+    allowedDomains: z.array(domain).default([...DEFAULT_ALLOWED_DOMAINS]),
+  }).prefault({}),
 })
 export type SuperagentConfig = z.infer<typeof ConfigSchema>
 

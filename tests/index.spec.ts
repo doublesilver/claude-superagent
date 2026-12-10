@@ -7,7 +7,7 @@ import type { RuntimeOptions } from '../src/app/runtime.ts'
 
 // Stubs capture what main() builds: each Runtime with its options, the servers, the CLI backend's options and the Sources.
 const made = vi.hoisted(() => ({ runtimes: [] as { options: RuntimeOptions; stop: ReturnType<typeof vi.fn> }[], servers: [] as { close: ReturnType<typeof vi.fn> }[],
-  backends: [] as { options: unknown; dispose: ReturnType<typeof vi.fn> }[], sources: [] as string[] }))
+  backends: [] as { options: unknown; dispose: ReturnType<typeof vi.fn> }[], sdkBackends: [] as { options: unknown }[], sources: [] as string[] }))
 vi.mock('../src/app/runtime.ts', () => ({ Runtime: class {
   ready = Promise.resolve()
   stop = vi.fn(async () => {})
@@ -25,16 +25,21 @@ vi.mock('../src/backend/cli.ts', () => ({ CliBackend: class {
   dispose = vi.fn(async () => {})
   constructor(readonly options: unknown) { made.backends.push(this) }
 } }))
+vi.mock('../src/backend/sdk.ts', () => ({ SdkBackend: class {
+  dispose = vi.fn(async () => {})
+  constructor(readonly options: unknown) { made.sdkBackends.push(this) }
+} }))
 vi.mock('../src/sources/github.ts', () => ({ register: () => { made.sources.push('github'); return async () => {} } }))
 vi.mock('../src/sources/feishu.ts', () => ({ register: () => { made.sources.push('feishu'); return async () => {} } }))
-const { main } = await import('../src/main.ts')
+const { main, INSTALL_DIR } = await import('../src/main.ts')
+const { DEFAULT_ALLOWED_DOMAINS } = await import('../src/backend/profiles.ts')
 
 let directory: string
 let file: string
 beforeEach(() => {
   directory = mkdtempSync(join(tmpdir(), 'main-'))
   file = join(directory, 'config.json')
-  made.runtimes.length = 0; made.servers.length = 0; made.backends.length = 0; made.sources.length = 0
+  made.runtimes.length = 0; made.servers.length = 0; made.backends.length = 0; made.sdkBackends.length = 0; made.sources.length = 0
   vi.spyOn(console, 'info').mockImplementation(() => {})
 })
 afterEach(() => { vi.restoreAllMocks(); rmSync(directory, { recursive: true, force: true }) })
@@ -61,7 +66,9 @@ it('reads a limit changed in the configuration file without a restart', async ()
 it('wires the CLI backend on claudePath, the configured role models, and the Feishu Source only when enabled', async () => {
   write({ backend: 'cli', claudePath: '/opt/claude/bin/claude', models: { orchestrator: 'haiku' }, sources: { feishu: { enabled: true } } })
   const { exit } = await started()
-  expect(made.backends.map(backend => backend.options)).toEqual([{ stateDir: join(directory, 'state'), command: ['/opt/claude/bin/claude'], idleTtlMs: 120000 }])
+  // The configuration file is a secret, and it and the installation (whose hook runs unsandboxed on every Bash call) are not writable (C1, H2).
+  expect(made.backends.map(backend => backend.options)).toEqual([{ stateDir: join(directory, 'state'), command: ['/opt/claude/bin/claude'], idleTtlMs: 120000,
+    secretPaths: [file], protectedPaths: [INSTALL_DIR, file], allowedDomains: [...DEFAULT_ALLOWED_DOMAINS] }])
   const { options } = made.runtimes.at(-1)!
   expect(options).toMatchObject({ claude: ['/opt/claude/bin/claude'], logger: console })
   expect(options.models!()).toEqual({ orchestrator: 'haiku', worker: 'sonnet' })
@@ -70,6 +77,23 @@ it('wires the CLI backend on claudePath, the configured role models, and the Fei
   expect(await exit).toBe(0)
   // A stop closes the server and the Runtime, then the backend's sessions.
   expect([made.servers[0]!.close.mock.calls.length, made.runtimes[0]!.stop.mock.calls.length, made.backends[0]!.dispose.mock.calls.length]).toEqual([1, 1, 1])
+})
+
+it('passes the isolation section to the CLI backend: extra secret paths and the host allowlist', async () => {
+  write({ isolation: { extraDenyPaths: ['/srv/keys'], allowedDomains: ['github.com'] } })
+  const { exit } = await started()
+  expect(made.backends[0]!.options).toMatchObject({ secretPaths: [file, '/srv/keys'], allowedDomains: ['github.com'] })
+  process.emit('SIGTERM')
+  expect(await exit).toBe(0)
+})
+
+it('gives the SDK backend the same isolation settings', async () => {
+  write({ backend: 'sdk', isolation: { extraDenyPaths: ['/srv/keys'] } })
+  const { exit } = await started()
+  expect(made.sdkBackends.map(backend => backend.options)).toEqual([{ isolation: { stateDir: join(directory, 'state'), claudeConfigDir: expect.any(String),
+    denyRead: [file, '/srv/keys', join(directory, 'state', 'run')], denyWrite: [INSTALL_DIR, file], allowedDomains: [...DEFAULT_ALLOWED_DOMAINS] } }])
+  process.emit('SIGTERM')
+  expect(await exit).toBe(0)
 })
 
 it('restarts on an account change by stopping the running Runtime and starting a new one on the same backend', async () => {

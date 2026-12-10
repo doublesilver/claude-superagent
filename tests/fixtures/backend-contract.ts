@@ -156,12 +156,16 @@ export function describeBackendContract(name: string, factory: () => BackendHarn
       expect(again.sessionId).toBe(handle.sessionId)
       expect(again.status()).toBe('idle')
     })
-    it('closes a session when the open signal aborts', async () => {
+    it('ties the open signal to the start: aborted before, it closes the session; aborted after, it leaves the session to its owner', async () => {
+      const aborted = new AbortController()
+      aborted.abort()
+      await backend.open(specFor('worker-gone'), [], aborted.signal).then(handle => { expect(handle.status()).toBe('closed') }, () => {})
+      expect(backend.get('worker-gone')?.status() ?? 'closed').toBe('closed')
       const controller = new AbortController()
       const handle = await backend.open(specFor(), [], controller.signal)
       controller.abort()
       await Promise.resolve()
-      expect(handle.status()).toBe('closed')
+      expect(handle.status()).toBe('idle')
     })
     it('rejects whenIdle on abort', async () => {
       const gate = deferred()

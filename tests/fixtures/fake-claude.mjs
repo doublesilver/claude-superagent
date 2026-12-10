@@ -6,7 +6,8 @@
 // The script is found beside the `--settings` file the backend wrote: `<run>/<key>.settings.json` -> `<run>/<key>.script.json`, a JSON
 // array of turns (one is taken per turn): { gate?: file name, text?, retries?, tasks?, exit?: { code }, apiKeySource?, rateLimit?,
 // assistantError?, subtype?, isError? }. A gate holds the turn until `<run>/<key>.gate.<name>` exists or the turn is interrupted; a
-// task with `afterTurn` outlives the turn until `<run>/<key>.finish.<id>` exists. Every start also records `<run>/<key>.invocation.json`, and every frame
+// task with `afterTurn` outlives the turn until `<run>/<key>.finish.<id>` exists; with FAKE_STOP_ANSWER_FIRST=1 in its environment, a `stop_task`
+// is answered before the task's end is announced. Every start also records `<run>/<key>.invocation.json`, and every frame
 // in and out goes to `<run>/<key>.trace.log`.
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
@@ -115,7 +116,12 @@ function onControl(frame) {
     case 'interrupt':
       if (turn) turn.interrupted = true
       return respond({ still_queued: held.map(message => message.uuid) })
-    case 'stop_task': return endTask(request.task_id, 'stopped') ? respond({}) : respond(undefined, `no task ${request.task_id}`)
+    case 'stop_task':
+      if (!tasks.has(request.task_id)) return respond(undefined, `no task ${request.task_id}`)
+      // W0 saw the end announced before the answer; FAKE_STOP_ANSWER_FIRST=1 answers first, an order the backend must also take.
+      if (process.env.FAKE_STOP_ANSWER_FIRST === '1') { respond({}); return void setTimeout(() => { endTask(request.task_id, 'stopped') }, 10) }
+      endTask(request.task_id, 'stopped')
+      return respond({})
     default: return respond(undefined, `unsupported ${request.subtype}`)
   }
 }

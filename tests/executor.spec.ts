@@ -8,6 +8,8 @@ import { messageUuid } from '../src/backend/ids.ts'
 import { WORKER_PROFILE } from '../src/backend/profiles.ts'
 import type { Assignment, Ticket, TicketInput } from '../src/core/index.ts'
 import { Later } from '../src/app/effects.ts'
+import { BudgetHold } from '../src/app/retry-health.ts'
+import { KV } from '../src/kv.ts'
 import { ClaudeExecutor, workerSessionId } from '../src/executor/claude.ts'
 
 const DIRECTORY = mkdtempSync(join(tmpdir(), 'executor-'))
@@ -24,6 +26,7 @@ function setup(max = 3) {
   const backend = new FakeBackend()
   const tickets = new Map<string, Ticket>()
   const handlers = new Map<string, (payload: never) => Promise<void>>()
+  const limits = new Map<string, () => number>()
   const prompts: { session: string; request: string; mode: unknown }[] = []
   let failures: Error[] = []
   const engine = {
@@ -49,19 +52,21 @@ function setup(max = 3) {
     promptedId: (session: string, requestId: string) => messageUuid(session, requestId),
     // Every message this fixture sends stands for one of the host's.
     sentByHost: () => true,
-    relay: vi.fn(), holds: vi.fn(async () => false),
+    relay: vi.fn(), holds: vi.fn(async () => false), hold: new BudgetHold(),
   }
   const open = () => [...tickets.values()].filter(ticket => !ticket.ended)
-  const store = { tickets: { get: (id: string) => tickets.get(id), open, list: () => [...tickets.values()] }, triggers: { get: () => undefined }, get: () => undefined, set: vi.fn(), delete: vi.fn(),
+  const kv = new Map<string, unknown>()
+  const store = { tickets: { get: (id: string) => tickets.get(id), open, list: () => [...tickets.values()] }, triggers: { get: () => undefined }, get: (name: string) => kv.get(name), set: vi.fn(), delete: vi.fn(),
     settings: () => ({ executor: { maxWorkers: max, prepare: '' }, policy: { rules: [] } }), atomic: (work: () => void) => { work() }, afterCommit: (work: () => void) => { work() } }
   const health = { get: () => undefined, set: vi.fn() }
   const executor = new ClaudeExecutor({ backend, subprocess: {} as never, engine: engine as never, store: store as never,
-    effects: { enqueue: vi.fn(), handle: (kind: string, handler: (payload: never) => Promise<void>) => { handlers.set(kind, handler) } } as never,
+    effects: { enqueue: vi.fn(), handle: (kind: string, handler: (payload: never) => Promise<void>, options?: { limit?: () => number }) => {
+      handlers.set(kind, handler); if (options?.limit) limits.set(kind, options.limit) } } as never,
     health: health as never, machine: { stateDir: DIRECTORY }, lifetime: new AbortController().signal, sessions: sessions as never, closing: () => false,
     paused: () => false, environment: () => [], sourceLink: async () => ({}), repliedTo: () => undefined })
   executor.install()
   const add = (ticket: Ticket) => { tickets.set(ticket.id, ticket); return ticket }
-  return { backend, executor, engine, sessions, handlers, prompts, add, tickets, failures: () => failures,
+  return { backend, executor, engine, sessions, handlers, limits, kv, prompts, add, tickets, failures: () => failures,
     /** Sends a message that starts a worker turn, as a delivery does. */
     async turn(id: string, script: Parameters<FakeBackend['script']>[1][number]) {
       const key = workerSessionId(id)
@@ -275,4 +280,87 @@ it('retries a launch that failed for a passing reason three times, then fails th
   expect(h.engine.report).not.toHaveBeenCalled()
   await launch()
   expect(h.engine.report).toHaveBeenCalledWith('t1', { state: 'failed', summary: expect.stringContaining('ECONNRESET') })
+})
+
+it('does not retry a process that ended outside a turn: nothing was cut, and the next delivery resumes the Session', async () => {
+  const h = setup()
+  h.add(ticketOf('t1', {}, { report: { state: 'ready', summary: 'PR ready', at: AT } }))
+  await h.turn('t1', { text: 'PR ready' })
+  await flush()
+  h.backend.emit({ type: 'exited', key: 'worker-t1', code: 1, signal: null, error: { class: 'transient', message: 'claude ended (code 1, signal none)' } })
+  await flush(10 * MIN)
+  expect(h.prompts.filter(prompt => prompt.request.startsWith('retry:'))).toEqual([])
+  expect(h.engine.report).not.toHaveBeenCalled()
+})
+
+it('does not deliver an Assignment whose Session a person took over while the launch prepared', async () => {
+  const h = setup()
+  const ticket = h.add(ticketOf('t1', {}, { state: 'pending' }))
+  const opened = Promise.withResolvers<void>()
+  const ensure = h.sessions.ensure.getMockImplementation()!
+  h.sessions.ensure.mockImplementationOnce(async (id: string) => { await opened.promise; return ensure(id) })
+  const launch = h.handlers.get('launch')!({ ticketId: 't1', assignmentId: ticket.assignments[0]!.id } as never)
+  await flush()
+  h.kv.set(KV.executor.takeover('t1'), true)
+  opened.resolve()
+  await expect(launch).rejects.toBeInstanceOf(Later)
+  expect(h.prompts).toEqual([])
+  expect(h.engine.assignmentStarted).not.toHaveBeenCalled()
+  expect(h.engine.report).not.toHaveBeenCalled()
+})
+
+it('holds all work while the usage limit is reached, then resumes the worker it stopped once the limit resets', async () => {
+  const h = setup()
+  h.add(ticketOf('t1'))
+  const pending = h.add(ticketOf('t2', {}, { state: 'pending' }))
+  const resetsAt = new Date(Date.now() + 60 * MIN).toISOString()
+  await h.turn('t1', { exit: { code: 143, signal: null, error: { class: 'budget-hold', code: 'usage_limit', message: `usage limit reached until ${resetsAt}`, resetsAt } } })
+  await flush()
+  expect(h.sessions.hold.active()).toBe(true)
+  expect(h.sessions.hold.endsAt()).toBe(resetsAt)
+  expect(h.engine.report).not.toHaveBeenCalled()
+  expect(h.limits.get('launch')!()).toBe(0)
+  expect(h.limits.get('delivery')!()).toBe(0)
+  await expect(h.handlers.get('launch')!({ ticketId: 't2', assignmentId: pending.assignments[0]!.id } as never)).rejects.toBeInstanceOf(Later)
+  await flush(60 * MIN - 1)
+  expect(h.prompts).toEqual([])
+  expect(h.backend.get('worker-t1')).toBeUndefined()
+  await flush(1)
+  expect(h.sessions.hold.active()).toBe(false)
+  expect(h.limits.get('launch')!()).toBeGreaterThan(0)
+  // The fake clock runs a zero-delay timer set during a tick one millisecond later.
+  await flush(1)
+  expect(h.prompts).toEqual([expect.objectContaining({ session: 'worker-t1', request: expect.stringMatching(/^limit-reset:a-t1:/), mode: 'queue' })])
+  expect(h.backend.get('worker-t1')).toBeDefined()
+  expect(h.engine.report).not.toHaveBeenCalledWith('t1', expect.objectContaining({ state: 'failed' }))
+})
+
+it('holds for 15 minutes when the limit gives no reset time', async () => {
+  const h = setup()
+  h.add(ticketOf('t1'))
+  await h.turn('t1', { exit: { code: 143, signal: null, error: { class: 'budget-hold', code: 'usage_limit', message: 'usage limit reached' } } })
+  await flush()
+  expect(h.sessions.hold.active()).toBe(true)
+  expect(Date.parse(h.sessions.hold.endsAt()!) - Date.now()).toBe(15 * MIN)
+  await flush(15 * MIN)
+  expect(h.sessions.hold.active()).toBe(false)
+  await flush(1)
+  expect(h.prompts.at(-1)).toMatchObject({ session: 'worker-t1', request: expect.stringMatching(/^limit-reset:a-t1:/) })
+  expect(h.engine.report).not.toHaveBeenCalledWith('t1', expect.objectContaining({ state: 'failed' }))
+})
+
+it('holds instead of failing the Ticket once rate_limit results persist past their three retries (PORT-PLAN 3.5)', async () => {
+  const h = setup()
+  h.add(ticketOf('t1'))
+  const limited = { result: { isError: true, subtype: 'success', errors: ['API Error: Rate limited'], assistantError: 'rate_limit', status: 429 } }
+  h.backend.script('worker-t1', [limited, limited, limited])
+  await h.turn('t1', limited)
+  await flush(15_000 + 30_000 + 60_000)
+  expect(h.prompts.filter(prompt => prompt.request.startsWith('retry:')).map(prompt => prompt.request)).toEqual(['retry:a-t1:1', 'retry:a-t1:2', 'retry:a-t1:3'])
+  await flush()
+  expect(h.engine.report).not.toHaveBeenCalledWith('t1', expect.objectContaining({ state: 'failed' }))
+  expect(h.sessions.hold.active()).toBe(true)
+  await flush(15 * MIN)
+  await flush(1)
+  expect(h.prompts.at(-1)).toMatchObject({ session: 'worker-t1', request: expect.stringMatching(/^limit-reset:a-t1:/) })
 })

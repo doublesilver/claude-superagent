@@ -65,7 +65,7 @@ The port keeps the rules above and the Ticket's own state, but Claude Code does 
 - **Handed-off commands.** The original exempted them from every limit and never woke the Executor. Here Claude Code's own limit applies, and their end starts a turn.
 - **Subagent shell rules.** The original gave subagents a 60-second background rule of their own. Here Claude Code decides, and the 5-second cap is not verified for them.
 - **Tool output.** The original pruned old tool results at 8192 characters. Claude Code's own output limits apply instead.
-- **Isolation.** Blocked commands are still denied by name, so a program run by absolute path gets past them, as before. The boundary that holds is the dedicated macOS user, the sandbox and the Read deny rules described in the deployment guide.
+- **Isolation.** Blocked commands are still denied by name, so a program run by absolute path gets past them, as before. The boundary that holds is the dedicated macOS user, the sandbox, the write block and the deny rules described in the deployment guide.
 - **Taking over a Session.** What happens when a person and the host write to the same Claude session file at once is not verified, so the host never lets them overlap: see Taking over a Session below.
 
 ### Idle processes
@@ -107,7 +107,7 @@ Ticket-specific values come from its directory and originating Trigger. Other va
 
 Workers reach GitHub through the agent account's `gh` and Feishu through the bot's `lark-cli`. Blocked commands fail when invoked by name.
 
-These wrappers and directories establish defaults, not a security boundary. A worker can still execute a program by absolute path. The deployment guide describes the isolation that does hold.
+These wrappers and directories establish defaults, not a security boundary. A worker can still execute a program by absolute path. The deployment guide describes the isolation that does hold: a worker writes only in its own Ticket directory, cannot read secrets, the database or other Tickets' directories, and reaches only the allowed hosts.
 
 ## Merging
 

@@ -1,11 +1,11 @@
 /** `ClaudeBackend` on the Claude Agent SDK: one streaming-input `query()` per session, in the host process. */
 import { createSdkMcpServer, getSessionInfo, getSessionMessages, query, tool } from '@anthropic-ai/claude-agent-sdk'
-import type { HookCallback, Options, SDKMessage, SDKUserMessage, SettingSource } from '@anthropic-ai/claude-agent-sdk'
+import type { HookCallback, Options, SDKMessage, SDKUserMessage, SettingSource, Settings } from '@anthropic-ai/claude-agent-sdk'
 import { toBackendError } from './errors.ts'
 import { noWaitRefusal } from './bash-guard.ts'
 import { MCP_SERVER, toRawShape, toolContent } from './host-tools.ts'
 import { sessionUuid } from './ids.ts'
-import { profileEnv, roleOptions } from './profiles.ts'
+import { isolationSettings, profileEnv, roleOptions, type IsolationOptions } from './profiles.ts'
 import type { BackendError, BackendEvent, ClaudeBackend, HostTool, OutboundMessage, SessionHandle, SessionKey, SessionSpec, TaskInfo, ToolProfile,
   TranscriptEntry, TurnResult } from './types.ts'
 
@@ -25,6 +25,11 @@ export interface SdkBackendOptions {
   sessionMessages?: (sessionId: string, options: { dir?: string }) => Promise<{ type: string; uuid: string; message: unknown }[]>
   models?: { id: string; label: string }[]
   now?: () => Date
+  /**
+   * The sandbox, write block and deny rules the CLI backend writes to `--settings`, passed as the `settings` option (the SDK's
+   * equivalent of that flag); each session adds its own `cwd`. Without it a session runs unisolated, so the process entry always sets it.
+   */
+  isolation?: Omit<IsolationOptions, 'hookCommand' | 'cwd'>
 }
 const DEFAULT_MODELS = [{ id: 'opus', label: 'Opus' }, { id: 'sonnet', label: 'Sonnet' }, { id: 'haiku', label: 'Haiku' }]
 /** Longest foreground command a router session may ask for before the guard refuses it. */
@@ -122,6 +127,8 @@ class SdkSession implements SessionHandle {
   private readonly abort = new AbortController()
   /** Uuids sent as turn-triggering messages that no frame has reported as consumed yet. */
   private readonly awaiting = new Set<string>()
+  /** Of `awaiting`, those sent with `priority: later` while a turn ran: the turn after it takes them. */
+  private readonly deferred = new Set<string>()
   private turnConsumed: string[] = []
   private inTurn = false
   private assistantError: string | undefined
@@ -168,6 +175,7 @@ class SdkSession implements SessionHandle {
       permissionMode: profile.permissionMode,
       permissionPrompts: 'none',
       settingSources: roleOptions(spec.role).settingSources as SettingSource[],
+      ...this.owner.isolation ? { settings: isolationSettings({ ...this.owner.isolation, cwd: spec.cwd }) as Settings } : {},
       additionalDirectories: [spec.skillsDir],
       ...server ? { mcpServers: { [MCP_SERVER]: server }, strictMcpConfig: true } : {},
       hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [bashHook(profile)] }] },
@@ -191,6 +199,7 @@ class SdkSession implements SessionHandle {
       return
     }
     this.awaiting.add(message.uuid)
+    if (message.delivery === 'queue' && this.state === 'running') this.deferred.add(message.uuid)
     if (this.state === 'idle') this.beginTurn()
     this.input.push(frame)
   }
@@ -266,13 +275,17 @@ class SdkSession implements SessionHandle {
         }
         return
       case 'result': {
-        this.consume(message.user_message_uuids)
+        // A result that names no messages took those of its turn, like the CLI's settle: all but the ones held for the next turn.
+        this.consume(message.user_message_uuids ?? [...this.awaiting].filter(uuid => !this.deferred.has(uuid)))
+        this.deferred.clear()
         const failed = message.subtype !== 'success'
         const errors = [...failed ? message.errors : [], ...this.assistantError ? [this.assistantError] : []]
+        const status = (message as { api_error_status?: unknown }).api_error_status
+        const known = typeof status === 'number' ? { status } : {}
         const error = failed || message.is_error ? toBackendError({ kind: 'result', subtype: message.subtype, isError: message.is_error,
-          message: errors.join('\n'), ...this.assistantError ? { assistantError: this.assistantError } : {} }, errors.join('\n') || message.subtype) : undefined
+          message: errors.join('\n'), ...this.assistantError ? { assistantError: this.assistantError } : {}, ...known }, errors.join('\n') || message.subtype) : undefined
         const result: TurnResult = { subtype: message.subtype, isError: message.is_error, ...!failed && message.result ? { text: message.result } : {},
-          ...errors.length ? { errors } : {}, ...error ? { error } : {}, costUsd: message.total_cost_usd, modelUsage: message.modelUsage, numTurns: message.num_turns,
+          ...errors.length ? { errors } : {}, ...error ? { error } : {}, ...this.assistantError ? { assistantError: this.assistantError } : {}, ...known, costUsd: message.total_cost_usd, modelUsage: message.modelUsage, numTurns: message.num_turns,
           consumed: this.turnConsumed, permissionDenials: message.permission_denials.length }
         this.turnConsumed = []
         this.inTurn = false
@@ -282,6 +295,17 @@ class SdkSession implements SessionHandle {
           this.state = 'idle'
           for (const waiter of this.waiters.splice(0)) waiter.resolve()
         }
+        return
+      }
+      case 'rate_limit_event': {
+        // The subscription's usage limit refused the request, as the CLI backend reads the same event: the session ends as a budget hold.
+        const info = message.rate_limit_info
+        if (info.status !== 'rejected') return
+        const resetsAt = typeof info.resetsAt === 'number' ? new Date(info.resetsAt * 1000).toISOString() : undefined
+        this.closing = true
+        this.query.close()
+        this.finish({ code: null, signal: null }, undefined, undefined, { class: 'budget-hold', code: 'usage_limit',
+          message: resetsAt ? `usage limit reached until ${resetsAt}` : 'usage limit reached', ...resetsAt ? { resetsAt } : {} })
         return
       }
       default:
@@ -311,9 +335,10 @@ class SdkSession implements SessionHandle {
     }
   }
   /** Ends the session: `message` is set when the end was not requested, and then classified. */
-  private finish(exit: { code: number | null; signal: string | null }, message?: string, spawnError?: string): void {
+  private finish(exit: { code: number | null; signal: string | null }, message?: string, spawnError?: string, fatal?: BackendError): void {
     if (this.state === 'closed') return
-    const error: BackendError | undefined = message === undefined ? undefined : toBackendError({ kind: 'exit', ...exit, ...spawnError ? { spawnError } : {}, gotResult: false }, message)
+    const error: BackendError | undefined = fatal ?? (message === undefined ? undefined
+      : toBackendError({ kind: 'exit', ...exit, ...spawnError ? { spawnError } : {}, gotResult: false }, message))
     this.state = 'closed'
     this.input.end()
     this.abort.abort()
@@ -328,12 +353,15 @@ export class SdkBackend implements ClaudeBackend {
   readonly kind = 'sdk'
   /** @internal */
   readonly queryFn: QueryFn
+  /** @internal */
+  readonly isolation: SdkBackendOptions['isolation']
   private readonly sessions = new Map<SessionKey, SdkSession>()
   /** Sessions this process opened, with whether a message ever reached them (only then does a transcript exist to resume). */
   private readonly known = new Map<string, { cwd: string; used: boolean }>()
   private readonly listeners = new Set<(event: BackendEvent) => void>()
   constructor(private readonly options: SdkBackendOptions = {}) {
     this.queryFn = options.query ?? (params => query(params))
+    this.isolation = options.isolation
   }
   /** @internal */
   now(): Date { return this.options.now?.() ?? new Date() }
@@ -367,8 +395,8 @@ export class SdkBackend implements ClaudeBackend {
     // The SDK reports `system/init` only with the first message, so `started` is announced here from the spec.
     this.emit({ type: 'started', key: spec.key, sessionId, init: { model: spec.model, tools: spec.profile.builtinTools,
       mcpServers: tools.length ? [{ name: MCP_SERVER, status: 'pending' }] : [], apiKeySource: 'unverified', version: 'sdk' } })
+    // The signal bounds the start only, which is over here: a host stop closes a started session itself, with its grace.
     if (signal.aborted) void session.close({ graceMs: 0 })
-    else signal.addEventListener('abort', () => { void session.close({ graceMs: 0 }) }, { once: true })
     return session
   }
   get(key: SessionKey): SessionHandle | undefined { return this.sessions.get(key) }

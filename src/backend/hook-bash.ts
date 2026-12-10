@@ -30,6 +30,8 @@ export function decideBash(event: unknown, options: HookOptions): HookDecision {
     const refusal = noWaitRefusal(input, options.noWaitMaxMs)
     if (refusal) return { action: 'deny', reason: refusal }
   }
+  // A background command never holds the turn, so the foreground cap is not its limit (the SDK hook skips it too).
+  if (input.run_in_background === true) return { action: 'pass' }
   if (timeout === undefined || timeout > options.capMs) input.timeout = options.capMs
   return { action: 'allow', input }
 }

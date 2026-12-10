@@ -158,9 +158,11 @@ export class StreamTranslator {
     const errors = [...this.assistantError ? [this.assistantError] : [], ...strings(frame.errors)]
     const text = str(frame.result)
     const subtype = str(frame.subtype) ?? 'unknown'
+    const status = num(frame.api_error_status)
     const error = isError || subtype.startsWith('error_') ? toBackendError({ kind: 'result', subtype, isError, message: errors.join('\n'),
-      ...this.assistantError ? { assistantError: this.assistantError } : {} }, errors.join('\n') || subtype) : undefined
+      ...this.assistantError ? { assistantError: this.assistantError } : {}, ...status !== undefined ? { status } : {} }, errors.join('\n') || subtype) : undefined
     const result: TurnResult = { subtype, isError, ...text ? { text } : {}, ...errors.length ? { errors } : {}, ...error ? { error } : {},
+      ...this.assistantError ? { assistantError: this.assistantError } : {}, ...status !== undefined ? { status } : {},
       costUsd: Math.max(0, total - (this.lastTotalCost ?? total)), modelUsage: frame.modelUsage ?? {}, numTurns: num(frame.num_turns) ?? 0, consumed: this.consumed,
       permissionDenials: Array.isArray(frame.permission_denials) ? frame.permission_denials.length : 0 }
     this.lastTotalCost = total
