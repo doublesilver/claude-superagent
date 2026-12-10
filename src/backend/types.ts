@@ -40,7 +40,10 @@ export interface SessionSpec {
   model: string
   effort?: Effort
   systemPrompt: { mode: 'replace' | 'append'; text: string; revision: number }
-  /** `--add-dir` / `additionalDirectories`. */
+  /**
+   * Holds `.claude/skills/<name>/SKILL.md` of the prompt revision. The CLI loads it through `--plugin-dir` (a plugin whose `skills`
+   * link here), because `--add-dir` skills do not load under `--setting-sources ""` (W0, package E); the SDK passes it as `additionalDirectories`.
+   */
   skillsDir: string
   /** The complete child environment, built from an allowlist; nothing is inherited from `process.env`. */
   env: Record<string, string>
@@ -66,6 +69,8 @@ export interface TurnResult {
   isError: boolean
   text?: string
   errors?: string[]
+  /** The classified failure of a turn that ended in error (see `toBackendError`); `errors` keeps the raw messages. */
+  error?: BackendError
   costUsd: number
   modelUsage: unknown
   numTurns: number
@@ -77,7 +82,8 @@ export interface TranscriptEntry {
   uuid?: string
   role: 'user' | 'assistant' | 'system'
   text: string
-  at: string
+  /** When the entry was written, where the transcript records it. */
+  at?: string
 }
 export type BackendEvent =
   | { type: 'started'; key: SessionKey; sessionId: string; pid?: number

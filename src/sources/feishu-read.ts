@@ -166,6 +166,6 @@ export const feishuThreadContext: ThreadContext<{ readPageSize: number }> = {
     return { messages, next, body: { ...body }, status: body.status }
   },
   images: admissionImageKeys,
-  image: (agent, commands, trigger, message, key, stateDir, signal) =>
-    readAdmissionImage(agent, commands, { ...sourceRef(trigger), messageId: message.id }, message.text, key, stateDir, signal),
+  image: (commands, trigger, message, key, stateDir, signal) =>
+    readAdmissionImage(commands, { ...sourceRef(trigger), messageId: message.id }, message.text, key, stateDir, signal),
 }

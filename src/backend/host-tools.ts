@@ -18,3 +18,19 @@ export function parseArgs(tool: HostTool, args: unknown): { ok: true; value: unk
   const parsed = tool.schema.safeParse(args ?? {})
   return parsed.success ? { ok: true, value: parsed.data } : { ok: false, error: z.prettifyError(parsed.error) }
 }
+/** An MCP content block a tool may return as it is: text, or an image the model sees as a picture. */
+export type ToolContent = { type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string }
+const isContent = (value: unknown): value is ToolContent => {
+  const block = value as Record<string, unknown> | null
+  return typeof block === 'object' && block !== null && (block.type === 'text' && typeof block.text === 'string'
+    || block.type === 'image' && typeof block.data === 'string' && typeof block.mimeType === 'string')
+}
+/**
+ * The MCP `content` of a tool's result: an image block or an array of content blocks passes through, so `orchestrator_eval_read`
+ * shows the model the picture rather than its base64 as text; any other value is one text block (a string as it is, else its JSON).
+ */
+export function toolContent(value: unknown): ToolContent[] {
+  if (isContent(value) && value.type === 'image') return [value]
+  if (Array.isArray(value) && value.length && value.every(isContent)) return value
+  return [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value ?? null) }]
+}

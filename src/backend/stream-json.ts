@@ -3,6 +3,7 @@
  * Turn boundaries follow W0: `system/init` is sent again every turn, and a `shouldQuery:false` input yields an `init` and an empty
  * `result` (num_turns 0) that belong to no turn.
  */
+import { toBackendError } from './errors.ts'
 import type { BackendEvent, SessionKey, TaskInfo, TurnResult } from './types.ts'
 
 /** One decoded stdout line. */
@@ -156,7 +157,10 @@ export class StreamTranslator {
     const total = num(frame.total_cost_usd) ?? this.lastTotalCost ?? 0
     const errors = [...this.assistantError ? [this.assistantError] : [], ...strings(frame.errors)]
     const text = str(frame.result)
-    const result: TurnResult = { subtype: str(frame.subtype) ?? 'unknown', isError, ...text ? { text } : {}, ...errors.length ? { errors } : {},
+    const subtype = str(frame.subtype) ?? 'unknown'
+    const error = isError || subtype.startsWith('error_') ? toBackendError({ kind: 'result', subtype, isError, message: errors.join('\n'),
+      ...this.assistantError ? { assistantError: this.assistantError } : {} }, errors.join('\n') || subtype) : undefined
+    const result: TurnResult = { subtype, isError, ...text ? { text } : {}, ...errors.length ? { errors } : {}, ...error ? { error } : {},
       costUsd: Math.max(0, total - (this.lastTotalCost ?? total)), modelUsage: frame.modelUsage ?? {}, numTurns: num(frame.num_turns) ?? 0, consumed: this.consumed,
       permissionDenials: Array.isArray(frame.permission_denials) ? frame.permission_denials.length : 0 }
     this.lastTotalCost = total

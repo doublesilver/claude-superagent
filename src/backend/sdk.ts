@@ -2,7 +2,7 @@
 import { createSdkMcpServer, getSessionInfo, getSessionMessages, query, tool } from '@anthropic-ai/claude-agent-sdk'
 import type { HookCallback, Options, SDKMessage, SDKUserMessage, SettingSource } from '@anthropic-ai/claude-agent-sdk'
 import { toBackendError } from './errors.ts'
-import { MCP_SERVER, toRawShape } from './host-tools.ts'
+import { MCP_SERVER, toRawShape, toolContent } from './host-tools.ts'
 import { sessionUuid } from './ids.ts'
 import { profileEnv, roleOptions } from './profiles.ts'
 import type { BackendError, BackendEvent, ClaudeBackend, HostTool, OutboundMessage, SessionHandle, SessionKey, SessionSpec, TaskInfo, ToolProfile,
@@ -149,8 +149,7 @@ class SdkSession implements SessionHandle {
     const server = tools.length ? { alwaysLoad: true, ...createSdkMcpServer({ name: MCP_SERVER, alwaysLoad: true, tools: tools.map(hostTool => tool(hostTool.name, hostTool.description,
       toRawShape(hostTool), async args => {
         try {
-          const value = await hostTool.execute(args, this.abort.signal, this.key)
-          return { content: [{ type: 'text' as const, text: typeof value === 'string' ? value : JSON.stringify(value ?? null) }] }
+          return { content: toolContent(await hostTool.execute(args, this.abort.signal, this.key)) }
         } catch (error) {
           return { content: [{ type: 'text' as const, text: error instanceof Error ? error.message : String(error) }], isError: true }
         }
@@ -271,8 +270,10 @@ class SdkSession implements SessionHandle {
         this.consume(message.user_message_uuids)
         const failed = message.subtype !== 'success'
         const errors = [...failed ? message.errors : [], ...this.assistantError ? [this.assistantError] : []]
+        const error = failed || message.is_error ? toBackendError({ kind: 'result', subtype: message.subtype, isError: message.is_error,
+          message: errors.join('\n'), ...this.assistantError ? { assistantError: this.assistantError } : {} }, errors.join('\n') || message.subtype) : undefined
         const result: TurnResult = { subtype: message.subtype, isError: message.is_error, ...!failed && message.result ? { text: message.result } : {},
-          ...errors.length ? { errors } : {}, costUsd: message.total_cost_usd, modelUsage: message.modelUsage, numTurns: message.num_turns,
+          ...errors.length ? { errors } : {}, ...error ? { error } : {}, costUsd: message.total_cost_usd, modelUsage: message.modelUsage, numTurns: message.num_turns,
           consumed: this.turnConsumed, permissionDenials: message.permission_denials.length }
         this.turnConsumed = []
         this.inTurn = false

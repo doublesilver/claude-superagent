@@ -81,6 +81,16 @@ describe('McpHttpHost', () => {
     expect(bad.isError).toBe(true)
     expect(calls.map(call => call.tool)).toEqual(['boom'])
   })
+  it('passes an image result through as MCP image content, and content arrays as they are, instead of their JSON as text', async () => {
+    const image = { type: 'image', data: 'aGVsbG8=', mimeType: 'image/png' }
+    const blocks = [{ type: 'text', text: 'caption' }, image]
+    const pictures = host.register('worker-t3', 'worker', [tool('picture', () => image), tool('album', () => blocks), tool('card', () => ({ type: 'image' }))])
+    const client = await connect(pictures.url)
+    expect((await client.callTool({ name: 'picture', arguments: {} })).content).toEqual([image])
+    expect((await client.callTool({ name: 'album', arguments: {} })).content).toEqual(blocks)
+    // An object that only looks like a block stays data.
+    expect((await client.callTool({ name: 'card', arguments: {} })).content).toEqual([{ type: 'text', text: '{"type":"image"}' }])
+  })
   it('revokes a token on unregister, and a new registration replaces the old token', async () => {
     host.unregister('worker-t1')
     expect((await fetch(worker.url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' })).status).toBe(404)

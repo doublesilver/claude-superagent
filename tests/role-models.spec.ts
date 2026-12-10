@@ -50,7 +50,8 @@ it('replaces the system prompt for the orchestrator and appends to Claude Code\'
   expect(master.systemPrompt).toMatchObject({ mode: 'replace', revision: 1 })
   expect(master.systemPrompt.text).toContain('[claude-superagent prompt revision 1]')
   expect(master.systemPrompt.text).toContain('composed orchestrator for revision 1')
-  expect(master.systemPrompt.text).toContain('mcp__sa__')
+  // How host tools are named is said once, in the shared prompt part (prompts/shared.md), not again around it.
+  expect(master.systemPrompt.text).not.toContain('mcp__sa__')
   expect(master.profile.backgroundTasks).toBe(false)
   expect(master.env).toMatchObject({ PATH: '/usr/bin', CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1', BASH_DEFAULT_TIMEOUT_MS: '5000' })
   await sessions.ensure(WORKER, '/tmp/work', 'T1', 'worker')

@@ -1,6 +1,4 @@
 /** Main Session tools for routing triggers, assessing candidates, sending replies, and updating settings and prompts. */
-import type { Context } from '@deepseek-ai/cordis'
-import type { Agent } from '@deepseek-ai/dsh-agent'
 import { z } from 'zod'
 import { UserError, followupOwners, key, reasonText, type Decision, type DecisionKind, type EngineForMainSession, type EngineForPeople }
   from '../../core/index.ts'
@@ -12,13 +10,15 @@ import { readResource, type MainResourceHost, type ResourceHost } from '../resou
 import type { Sessions } from '../sessions.ts'
 import type { Settings } from '../settings.ts'
 import type { Store } from '../store.ts'
-import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
+import type { HostTool } from '../../backend/types.ts'
+import { AcknowledgementSchema, readTool, tool } from './tool.ts'
 
 const RoutingNoteSchema = z.string().trim()
   .refine(text => wordCount(text) <= NOTE_WORDS, `Routing note must not exceed ${NOTE_WORDS} words (Chinese uses word segmentation). Shorten it; do not split it across deliveries.`)
   .describe(`Optional routing background or explicit human constraint, at most ${NOTE_WORDS} words. Never add implementation instructions or replace the original source.`)
 export interface MainToolsHost {
-  readonly context: Context
+  /** Receives the warning for a routing item that could not be recorded. */
+  readonly logger: Pick<Console, 'warn'>
   readonly engine: Pick<EngineForMainSession, 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note'> & EngineForPeople
   readonly store: Pick<Store, 'tickets' | 'triggers' | 'threads' | 'atomic' | 'replyStatus' | 'settings'>
   readonly prompts: Pick<Prompts, 'preview' | 'save'>
@@ -122,7 +122,7 @@ function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string
  * `orchestrator_route`: routing decisions for several triggers in one call, in order. Each runs as its own Engine command; one
  * that is refused, or fails, is answered so, and the others still run.
  */
-function routeTool(host: MainToolsHost): Tool {
+function routeTool(host: MainToolsHost): HostTool {
   return tool({
     name: 'orchestrator_route',
     description: 'Route candidates, one item each by the card\'s trigger_id, in one call: accept an explicit request as a new ticket, attach a trigger to an existing ticket, stop a ticket on a person\'s stop message, or ignore a candidate that needs no ticket or stop, as dispatch says. Items run in order and each is answered on its own; a refused item leaves the others. An inferred candidate may be ignored here; accepting one goes through orchestrator_eval_decide.',
@@ -142,7 +142,7 @@ function routeTool(host: MainToolsHost): Tool {
             ...(ticket ? { ticket: ticketCard(ticket) } : {}) }
         } catch (error) {
           if (error instanceof UserError) return { ...head, refused: error.message }
-          host.context.logger.warn('dsh-superagent could not route trigger %s: %s', item.trigger_id, String(error))
+          host.logger.warn(`claude-superagent could not route trigger ${item.trigger_id}: ${String(error)}`)
           return { ...head, refused: `Not recorded: ${error instanceof Error ? error.message : String(error)}; retry this item` }
         }
       })
@@ -151,8 +151,8 @@ function routeTool(host: MainToolsHost): Tool {
     },
   })
 }
-/** Builds the main Session's tools; `agent` scopes prompt preview resources to that Session. */
-export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
+/** Builds the main Session's tools; the calling Session's key scopes prompt preview resources to that Session. */
+export function mainTools(host: MainToolsHost): HostTool[] {
   const resources: MainResourceHost = { ...host.resources, sessions: host.sessions, settings: host.settings }
   return [
     readTool('Read one page of a resource the resource parameter lists, such as the ticket list or a ticket. Follow next_offset, and next_resource where a page names one.',
@@ -209,7 +209,7 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
       name: 'orchestrator_eval_read',
       description: 'Read more of a candidate\'s context, always with its trigger_id: a message or stub whole by message_id, an image by image_id, the root, the parent, a thread page by cursor, or a file or directory by path.',
       schema: EvalReadSchema,
-      execute: async (read, signal) => host.assessor.read(agent, read, signal),
+      execute: async (read, signal) => host.assessor.read(read, signal),
     }),
     tool({
       name: 'orchestrator_eval_decide',
@@ -283,12 +283,12 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
         baseRevision: z.number().int().min(0).optional().describe('The revision the configuration edits; required unless preview is set.'),
         preview: z.boolean().default(false).describe('true saves nothing: it composes both roles\' prompts from the configuration and returns their prompt-preview resources.'),
       }).strict(),
-      execute: async args => {
+      execute: async (args, _signal, caller) => {
         if (args.preview) {
           const preview = host.prompts.preview(args.config)
           return { scope: preview.scope, previews: (['orchestrator', 'worker'] as const).map(role => {
-            const resource = `prompt-preview/${key(agent.id, role, preview[role])}`
-            host.resources.pages.set(`${agent.id}:${resource}`, preview[role])
+            const resource = `prompt-preview/${key(caller, role, preview[role])}`
+            host.resources.pages.set(`${caller}:${resource}`, preview[role])
             return { role, chars: preview[role].length, read: resource }
           }) }
         }

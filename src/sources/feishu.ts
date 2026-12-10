@@ -1,12 +1,11 @@
-/** Feishu source kind definition, policy synchronization, and Cordis plugin entry. */
-import type { Context } from '@deepseek-ai/cordis'
+/** Feishu source kind definition, policy synchronization, and its `register` entry. */
 import { z } from 'zod'
 import { FeishuBotSchema } from '../deployment.ts'
 import { feishuLink, sendFeishu } from './feishu-channel.ts'
 import { feishuThreadContext } from './feishu-read.ts'
 import { refreshChatNames, runFeishu } from './feishu-loops.ts'
 import { SOURCE, feishuTriggerId } from './feishu-trigger.ts'
-import { sourceContext } from './host.ts'
+import { sourceContext, type SourceHost } from './host.ts'
 import type { Localized, SourceKind } from './kind.ts'
 import type { SourceRegistry } from './registry.ts'
 
@@ -127,13 +126,10 @@ export const feishuKind: SourceKind<FeishuConfig> = {
 /** Returns the Feishu Source's settings, falling back to schema defaults while the Feishu plugin is disabled. */
 export const feishuSettings = (sources: SourceRegistry): FeishuConfig => sources.instance<FeishuConfig>(SOURCE)?.config ?? FeishuConfigSchema.parse({})
 
-export const name = 'dsh-superagent-feishu'
-export const inject = ['orchestrator']
-export function apply(ctx: Context): void {
-  ctx.effect(() => ctx.orchestrator.sources.register(feishuKind), 'feishu: source kind')
-  ctx.effect(() => {
-    const controller = new AbortController()
-    const running = runFeishu(sourceContext(ctx.orchestrator, feishuKind), controller.signal)
-    return async () => { controller.abort(); await running }
-  })
+/** Registers the Feishu Source kind with `host` and starts its loops; the returned function stops them and unregisters the kind. */
+export function register(host: SourceHost): () => Promise<void> {
+  const unregister = host.sources.register(feishuKind)
+  const controller = new AbortController()
+  const running = runFeishu(sourceContext(host, feishuKind), controller.signal)
+  return async () => { controller.abort(); await running; unregister() }
 }

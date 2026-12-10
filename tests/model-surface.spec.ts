@@ -2,21 +2,23 @@
  * Model surface contract tests: verify registered tools, system prompts, skills, and session inputs for the
  * orchestrator and worker roles against tool schemas, environment variables, glossary rules (`docs/001`), and size budgets.
  */
-import { Context } from '@deepseek-ai/cordis'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { z } from 'zod'
 import { afterAll, beforeAll, expect, it, vi } from 'vitest'
-import type { UserMessage } from '@deepseek-ai/dsh-llm'
+import { FakeBackend } from '../src/backend/fake.ts'
+import { mcpToolName } from '../src/backend/host-tools.ts'
+import type { HostTool, SessionSpec } from '../src/backend/types.ts'
 import { latestAssignment } from '../src/core/index.ts'
 import { promptParts } from '../src/app/prompts.ts'
 import { RESOURCES } from '../src/app/resources.ts'
 import { TICKET_STATES } from '../src/app/cards.ts'
-import { Runtime } from '../src/app/runtime.ts'
-import { workerSessionId } from '../src/executor/dsh.ts'
+import { createRuntime as createFixtureRuntime } from './fixtures/runtime.ts'
+import type { Subprocess } from '../src/infra/subprocess.ts'
+import { workerSessionId, inputMessage } from '../src/executor/claude.ts'
 import { Store } from '../src/app/store.ts'
 import { Commands } from '../src/infra/commands.ts'
-import { inputMessage } from '../src/executor/dsh.ts'
 import { credentialHelper, workerGitConfig } from '../src/infra/environment.ts'
 import { IM_WORDS, NOTE_WORDS, checkedImText } from '../src/infra/text.ts'
 import { SettingsSchema } from '../src/policy.ts'
@@ -26,11 +28,8 @@ import { testMachine } from './fixtures/deployment.ts'
 
 type Role = 'orchestrator' | 'worker'
 interface Surface { where: string; owner: string; role: Role | 'both'; text: string }
-interface Tool {
-  name: string; description: string; parameters: unknown
-  execute: (args: unknown, execution: { signal: AbortSignal }) => Promise<unknown>
-}
-type Section = (context: { signal?: AbortSignal }) => string
+/** A host tool as the backend received it, with the JSON schema the model sees as its `parameters`. */
+interface Tool { name: string; description: string; parameters: unknown; tool: HostTool }
 interface Skill { name: string; description: string; content: string }
 
 /**
@@ -40,7 +39,7 @@ interface Skill { name: string; description: string; content: string }
 const BUDGET: Record<Role, number> = { orchestrator: 59_000, worker: 40_500 }
 const PROMPTS = 'prompts/, skills/', TOOLS = 'src/app/tools/', SESSIONS = 'src/app/sessions.ts'
 const NOTICES = 'src/app/notices.ts', LINKS = 'src/app/links.ts', ASSESSMENT = 'src/app/assessment.ts'
-const EXECUTOR = 'src/executor/dsh.ts', ERRORS = 'src/core/errors.ts'
+const EXECUTOR = 'src/executor/claude.ts', ERRORS = 'src/core/errors.ts'
 const TICKETS = 'src/core/tickets.ts', ASSIGNMENTS = 'src/core/assignments.ts'
 /** Regex patterns compiled from `orchestrator_read` resource templates (`<…>` matches one path segment; `…` matches the rest). */
 const RESOURCE_NAMES = RESOURCES.map(({ name }) => new RegExp(`^${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/<[^>]+>/g, '[^/\\s]+').replace('…', '.+')}$`))
@@ -66,7 +65,11 @@ const feishu = (id: string, text: string, overrides: Record<string, unknown> = {
 const sentences = (text: string) => text.split(/(?<=[.!?])\s+|\n+/)
 const words = (count: number) => Array.from({ length: count }, () => 'word').join(' ')
 
-/** Start a configured Runtime on a fake DSH host (as in tests/runtime.spec.ts) that records registered tools, prompts, skills, and delivered messages per session. */
+/** The one place that knows how a Runtime takes its backend: the runtime fixture's assembly. */
+const createRuntime = async ({ backend, subprocess, machine }: { backend: FakeBackend; subprocess: unknown; machine: ReturnType<typeof testMachine> }) =>
+  createFixtureRuntime({ backend, subprocess: subprocess as Subprocess, machine })
+
+/** Start a configured Runtime on a `FakeBackend` that records the tools, system prompt, skills and delivered messages of each session. */
 async function start() {
   const directory = mkdtempSync(join(tmpdir(), 'model-surface-'))
   const AGENT = join(directory, 'agent-gh'), BOT = join(directory, 'lark-bot')
@@ -93,54 +96,34 @@ async function start() {
     const argv = [...spec.argv]
     while (argv[0] === 'env' || /^[A-Z_]+=/.test(argv[0] ?? '')) argv.shift()
     const collected = { stdout: reader(answers[argv.join(' ')] ?? ''), stderr: reader('') }
-    return { done: Promise.resolve({ exitCode: 0, signal: null }), collected }
+    return { done: Promise.resolve({ exitCode: 0, signal: null }), terminate: () => {}, collected }
   } }
-  const agents = new Map<string, { status: string }>()
+  const backend = new FakeBackend()
   const tools = new Map<string, Map<string, Tool>>()
-  const sections = new Map<string, Section>()
+  const prompts = new Map<string, string>()
   const skills = new Map<string, Skill[]>()
   const inputs: { sessionId: string; text: string }[] = []
-  const create = async ({ sessionId }: { sessionId: string }) => {
-    if (agents.has(sessionId)) return
-    const agentCtx = new Context()
-    const own = new Map<string, Tool>(), registered: Skill[] = []
-    tools.set(sessionId, own); skills.set(sessionId, registered)
-    const register = (tool: Tool) => { own.set(tool.name, tool); return () => own.delete(tool.name) }
-    agentCtx.reflect.provide('tools', { register, get: () => undefined, restrict: () => () => {}, guard: () => () => {} })
-    agentCtx.reflect.provide('skills', { register: (skill: Skill) => { registered.push(skill); return () => {} } })
-    const section = (spec: { text: Section }) => { sections.set(sessionId, spec.text); return () => {} }
-    agentCtx.reflect.provide('systemPrompt', { section })
-    const inbox = { nextTurn: [] as UserMessage[], nextStep: [] as UserMessage[],
-      // A pending message taken out, as DSH's inbox does by its id.
-      remove: (id: string) => [inbox.nextTurn, inbox.nextStep].some(list => {
-        const at = list.findIndex(message => message.id === id)
-        if (at >= 0) list.splice(at, 1)
-        return at >= 0
-      }) }
-    const record = (message: UserMessage) => {
-      inputs.push({ sessionId, text: message.content.map(block => block.type === 'text' ? block.text : '').join('') })
-    }
-    const deliver = (queue: UserMessage[]) => (message: UserMessage) => {
-      queue.push(message); record(message); agents.get(sessionId)!.status = 'running'
-    }
-    const session = { id: sessionId, snapshotEvents: () => [], requestHeader: () => undefined, append: () => {} }
-    agents.set(sessionId, { id: sessionId, ctx: agentCtx, inbox, followup: deliver(inbox.nextTurn), steer: deliver(inbox.nextStep),
-      inject: record, status: 'idle', cancel: () => {}, whenIdle: async () => {}, session } as never)
-  }
-  const resolveAgent = async (id: string) => agents.has(id) ? { agent: agents.get(id) } : { error: { code: 'session/not-found' } }
-  const ctx = new Context()
-  const history = { read: async () => ({ events: [] }), [Symbol.asyncDispose]: async () => {} }
-  const services = { agents, llm: { resolveCallConfig: async (value: unknown) => value },
-    workspaceRegistry: { create: async (cwd: string) => ({ id: cwd }) },
-    sessionController: { create, resolveAgent, selectModel: async () => {}, rename: async () => {}, inspect: async () => ({ events: [] }) },
-    sessionPersistence: { flush: async () => {}, open: async () => history }, permissionPresets: { set: () => {} }, subprocess,
-    webServer: { host: '127.0.0.1', port: 3082, register: () => () => {} } }
-  for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
-  const seed = new Store(join(directory, 'orchestrator.sqlite'))
+  const open = backend.open.bind(backend)
+  vi.spyOn(backend, 'open').mockImplementation(async (spec: SessionSpec, hostTools: HostTool[], signal: AbortSignal) => {
+    const handle = await open(spec, hostTools, signal)
+    tools.set(spec.key, new Map(hostTools.map(tool => [tool.name, { name: tool.name, description: tool.description,
+      parameters: z.toJSONSchema(tool.schema), tool }])))
+    prompts.set(spec.key, spec.systemPrompt.text)
+    const root = join(spec.skillsDir, '.claude', 'skills')
+    skills.set(spec.key, readdirSync(root).map(directory => {
+      const text = readFileSync(join(root, directory, 'SKILL.md'), 'utf8')
+      const match = /^---\nname: ([^\n]+)\ndescription: ([^\n]+)\n---\n\n([\s\S]*)$/.exec(text)!
+      return { name: match[1]!, description: JSON.parse(match[2]!) as string, content: match[3]! }
+    }))
+    const send = handle.send.bind(handle)
+    handle.send = async message => { inputs.push({ sessionId: spec.key, text: message.text }); return send(message) }
+    return handle
+  })
+  const settingsSeed = new Store(join(directory, 'orchestrator.sqlite'))
   const github = { enabled: true, config: { repository: 'acme/widgets', cli: AGENT } }
-  seed.saveSettings(SettingsSchema.parse({ ...seed.settings(), sources: { github, feishu: { enabled: true, config: { cli: BOT } } } }))
-  seed.close()
-  const runtime = new Runtime(ctx, testMachine({ stateDir: directory }), () => {})
+  settingsSeed.saveSettings(SettingsSchema.parse({ ...settingsSeed.settings(), sources: { github, feishu: { enabled: true, config: { cli: BOT } } } }))
+  settingsSeed.close()
+  const runtime = await createRuntime({ backend, subprocess, machine: testMachine({ stateDir: directory }) })
   await runtime.ready
   runtime.sources.register(feishuKind); runtime.sources.register(githubKind)
   const settings = runtime.store.settings()
@@ -149,15 +132,16 @@ async function start() {
   runtime.store.saveSettings({ ...settings, policy: { ...settings.policy, sources: allowed }, eval: { ...settings.eval, mode: 'auto' },
     sources: { ...settings.sources, feishu: feishuSource } })
   const run = async (sessionId: string, name: string, args: unknown) =>
-    await tools.get(sessionId)!.get(name)!.execute(args, { signal: new AbortController().signal }) as Record<string, unknown>
+    await tools.get(sessionId)!.get(name)!.tool.execute(args, new AbortController().signal, sessionId) as Record<string, unknown>
   const stop = async () => { await runtime.stop(); vi.restoreAllMocks(); rmSync(directory, { recursive: true, force: true }) }
-  return { ctx, runtime, agents, tools, sections, skills, inputs, run, stop }
+  return { runtime, backend, tools, prompts, skills, inputs, run, stop }
 }
 type Host = Awaited<ReturnType<typeof start>>
 
 /** Exercise the orchestrator and worker workflows so all runtime-generated prompt sections, cards, notices, and errors are emitted. */
 async function drive(host: Host) {
   const { runtime, run } = host
+  const gates = { a: Promise.withResolvers<void>(), b: Promise.withResolvers<void>() }
   const master = runtime.masterId
   // Candidates wait, which the main Session decides in one call: a request it accepts, thanks it ignores, and plain chat in the
   // channel, a proactive candidate whose card shows it touches no rule, which it ignores from its card.
@@ -170,6 +154,8 @@ async function drive(host: Host) {
   expect(routed.results.map(result => result.decision)).toEqual(['accept', 'ignore', 'ignore'])
   expect(routed.results[2]!.reason).toMatch(/^Ignored from its card/)
   const a = routed.results[0]!.ticket!.ticket_id
+  // A worker's first turn is held open, as a real turn is while the worker works, so its tool calls land inside it.
+  host.backend.script(workerSessionId(a), [{ gate: gates.a.promise }])
   const answer = { trigger_id: request.id, purpose: 'answer', text: '是配置。' }
   const refusal = await run(master, 'orchestrator_reply', answer).then(() => '', (error: Error) => error.message)
   const proposal = feishu('5', '把副标题改成“浏览网页”', { mentions: [] })
@@ -181,6 +167,7 @@ async function drive(host: Host) {
     rule_assessments: [{ rule_id: 'copy', matched: true, reason: 'copy change' }, { rule_id: 'visual', matched: false, reason: 'not visual' }],
     direction: { implementation_requested: true, target_basis: 'specified', requires_design_decision: false, evidence: 'it names the text' } })).ticket as { ticket_id: string }
   const b = proactive.ticket_id
+  host.backend.script(workerSessionId(b), [{ gate: gates.b.promise }])
   await runtime.idle()
   const [workerA, workerB] = [a, b].map(workerSessionId) as [string, string]
   await run(workerA, 'orchestrator_report', { state: 'progress', summary: 'Needs a decision.', human_action: 'Desktop too?' })
@@ -199,6 +186,7 @@ async function drive(host: Host) {
   await runtime.pump()
   await runtime.idle()
   await run(workerA, 'orchestrator_report', { state: 'ready', summary: 'Done.' })
+  gates.a.resolve()
   await runtime.receive(feishu('2', '再加一个按钮', { mentions: [], root_id: 'om_1' }))
   await vi.waitFor(async () => {
     await runtime.pump()
@@ -210,8 +198,7 @@ async function drive(host: Host) {
     : rule.id === 'copy' ? { ...rule, instruction: `${rule.instruction} Keep the wording short.` } : rule)
   await runtime.settings.save('policy', { ...policy, rules }, runtime.store.blockRevision('policy'), 'panel')
   // Worker b's turn ends: it is idle, as DSH says when it emits the event.
-  host.agents.get(workerB)!.status = 'idle'
-  host.ctx.emit('agent/status', { agent: host.agents.get(workerB), status: 'idle' } as never)
+  gates.b.resolve()
   await vi.waitFor(() => expect(latestAssignment(runtime.store.tickets.get(b)!)?.report?.state).toBe('waiting'))
   runtime.engine.requestStatus(b)
   // Resume runs once the status request reached the worker (whose Assignment is then busy rather than settled), so it gets the recovery note.
@@ -247,7 +234,7 @@ function collect(host: Host, { a, b, workerA, workerB, refusal }: Awaited<Return
       surfaces.push({ where: `${role} prompt ${name}`, owner: PROMPTS, role: shared.has(name) ? 'both' : role, text })
     }
     // The revision line, the execution environment and the note on a proactive ticket come from the runtime.
-    const generated = parts.reduce((text, part) => text.replace(part.text, ''), host.sections.get(sessionId)!({}))
+    const generated = parts.reduce((text, part) => text.replace(part.text, ''), host.prompts.get(sessionId)!)
     surfaces.push({ where: `${role} prompt from the runtime`, owner: SESSIONS, role, text: generated })
   }
   for (const [role, sessionId] of [['orchestrator', runtime.masterId], ['worker', workerA]] as const) {
@@ -289,8 +276,10 @@ function collect(host: Host, { a, b, workerA, workerB, refusal }: Awaited<Return
 let host: Host
 let sessions: Awaited<ReturnType<typeof drive>>
 let surfaces: Surface[]
+let initialRules: { name: string; id: string; instruction: string }[]
 beforeAll(async () => {
   host = await start()
+  initialRules = host.runtime.store.settings().policy.rules
   sessions = await drive(host)
   surfaces = collect(host, sessions)
 })
@@ -311,7 +300,9 @@ function failures(): Map<string, string> {
   const variables = new Set(host.runtime.ticketEnvironment(host.runtime.store.tickets.get(sessions.a)!).map(variable => variable.key))
   for (const { where, owner, role, text } of surfaces) {
     const fail = (problem: string) => found.set(`${where}: ${problem}`, owner)
-    for (const [token] of text.matchAll(/\borchestrator_[a-z_]+/g)) if (!registered(token)) fail(`${token} is not a tool`)
+    for (const [token] of text.matchAll(/(?<![A-Za-z0-9_])orchestrator_[a-z_]+/g)) if (!registered(token)) fail(`${token} is not a tool`)
+    // A prefixed name is the exposed name of a tool; `mcp__sa__<name>` is the prefix rule itself.
+    for (const [, token] of text.matchAll(new RegExp(`${mcpToolName('')}([a-z_]+)`, 'g'))) if (!registered(token!)) fail(`${mcpToolName(token!)} is not a tool`)
     for (const [, name, values] of text.matchAll(/\b([a-z_]+)[=:] ?([a-z][a-z/-]*)/g)) {
       for (const value of options.has(name!) ? values!.split('/') : []) {
         if (!options.get(name!)!.has(value)) fail(`${name}=${value} is not an option`)
@@ -338,7 +329,7 @@ function failures(): Map<string, string> {
         const limit = /routing/i.test(sentence) ? NOTE_WORDS : IM_WORDS
         if (Number(count) !== limit) fail(`"${count} words" is not ${limit}`)
       }
-      for (const [token] of other && !names.test(sentence) ? sentence.matchAll(/\borchestrator_[a-z_]+/g) : []) {
+      for (const [token] of other && !names.test(sentence) ? sentence.matchAll(/(?<![A-Za-z0-9_])orchestrator_[a-z_]+/g) : []) {
         if (!registered(token) || tools[role as Role].has(token)) continue
         fail(`tells the ${role} to use ${token}, which only the ${other} has`)
       }
@@ -385,13 +376,14 @@ it('enforces the word limits the text states', async () => {
 })
 
 /** The enabled rules' lines of the main Session's Policy section, as the settings hold them now. */
-const ruleLines = () => host.runtime.store.settings().policy.rules.filter(rule => rule.enabled).map(rule => `- ${rule.name} (${rule.id}): ${rule.instruction}`)
+const ruleLine = (rule: { name: string; id: string; instruction: string }) => `- ${rule.name} (${rule.id}): ${rule.instruction}`
+const ruleLines = () => host.runtime.store.settings().policy.rules.filter(rule => rule.enabled).map(ruleLine)
 it.each(['orchestrator', 'worker'] as const)('keeps the %s within its character budget', role => {
   const ids = role === 'orchestrator' ? [host.runtime.masterId] : [sessions.workerA, sessions.workerB]
   // Strip machine-dependent variable values (such as directory paths), and the team's rules, before measuring prompt length.
-  const builtIn = (text: string) => ruleLines().reduce((rest, line) => rest.replace(line, ''), text).replace(/ = "[^"\n]*"/g, ' = ""')
-  const prompt = Math.max(...ids.map(id => builtIn(host.sections.get(id)!({})).length))
-  const definitions = [...toolsOf(role).values()].map(({ name, description, parameters }) => ({ name, description, parameters }))
+  const builtIn = (text: string) => initialRules.map(ruleLine).reduce((rest, line) => rest.replace(line, ''), text).replace(/ = "[^"\n]*"/g, ' = ""')
+  const prompt = Math.max(...ids.map(id => builtIn(host.prompts.get(id)!).length))
+  const definitions = [...toolsOf(role).values()].map(({ name, description, parameters }) => ({ name: mcpToolName(name), description, parameters }))
   const tools = JSON.stringify(definitions).length
   expect(prompt + tools, `${prompt} characters of prompt and ${tools} of tools`).toBeLessThanOrEqual(BUDGET[role])
 })
@@ -405,8 +397,10 @@ it('keeps the routing rules in dispatch, which says the main Session may accept 
 })
 
 it('lists in the main Session\'s Policy section exactly the enabled rules, as the drive\'s save left them', () => {
-  const text = host.sections.get(host.runtime.masterId)!({}), at = text.indexOf('## Policy')
-  const listed = text.slice(at, text.indexOf('\n\n', at)).split('\n').filter(line => line.startsWith('- '))
+  const text = host.runtime.prompts.compose(host.runtime.prompts.current().config, 'orchestrator'), at = text.indexOf('## Policy')
+  // The section ends the prompt, unless a blank line follows it.
+  const end = text.indexOf('\n\n', at)
+  const listed = text.slice(at, end < 0 ? undefined : end).split('\n').filter(line => line.startsWith('- '))
   expect(listed).toEqual(ruleLines())
   // The drive disabled the visual rule and changed the copy rule's instruction.
   expect(listed).toEqual([expect.stringMatching(/^- .* \(copy\): .*Keep the wording short\.$/)])

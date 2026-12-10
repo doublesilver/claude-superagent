@@ -5,3 +5,4 @@ Workers own implementation investigation, technical choices and verification.
 Outside an assessment, the orchestrator must not inspect code, detailed logs, linked documents or technical discussion, or solve worker blockers itself; leave those activities to workers.
 Routing does not authorize rewriting the request: do not add requirements, implementation plans, acceptance criteria or repeated policy checklists.
 Workers derive requirements from the original source and standing policy, not router-added instructions.
+Host tools appear as mcp__sa__<name>, such as mcp__sa__orchestrator_read; this text names them without the prefix.

@@ -290,6 +290,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 
 | Path | Responsibility |
 | --- | --- |
+| `src/main.ts` | The process entry: loads the configuration, picks the CLI or SDK backend, wires the Store, Runtime, Sessions, Executor, Sources and management server by hand, and shuts down on a signal |
 | `src/backend/cli.ts` | `CliBackend`: one `claude -p` stream-json process per Session, with control requests for interrupt and stop_task, isolation flags and the login check |
 | `src/backend/stream-json.ts` | Translates Claude Code's stream-json frames into backend events and turn boundaries |
 | `src/backend/mcp-http.ts` | The host's MCP server over loopback HTTP, one token per Session, worker tools scoped to their Ticket |
@@ -422,6 +423,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 
 | Test | Covers |
 | --- | --- |
+| `tests/config-example.spec.ts` | `examples/config.example.json` against the configuration schema |
+| `tests/host-tools.spec.ts` | Every host tool: unique names and schemas that convert to MCP raw shapes, with the strict checks applied when run |
 | `tests/backend-cli.spec.ts` | `CliBackend` on a fake `claude` that replays recorded frames: the contract, arguments, environment guards and login checks |
 | `tests/backend-sdk.spec.ts` | `SdkBackend` on an injected `query`: the contract and its options |
 | `tests/mcp-http.spec.ts` | The host MCP server: tokens and the separation of main and worker tools |

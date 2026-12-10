@@ -1,9 +1,7 @@
 /** Lifecycle, prompt/skill/tool binding, message delivery, and model retry tracking for orchestrator and worker Claude sessions. */
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import type { z } from 'zod'
 import { profileEnv, profileFor, roleOptions, withBlockedCommands } from '../backend/profiles.ts'
-import { mcpToolName } from '../backend/host-tools.ts'
 import type { ClaudeBackend, HostTool, SessionHandle, SessionSpec } from '../backend/types.ts'
 import { key, liveTicket, type Ticket } from '../core/index.ts'
 import { mandateInstructions, ticketOfSession } from '../executor/dsh.ts'
@@ -17,7 +15,6 @@ import { RetryHealth } from './retry-health.ts'
 import { resolveRoleModel } from './role-models.ts'
 import { bundledSkills } from './skill-files.ts'
 import type { Store } from './store.ts'
-import type { Tool } from './tools/tool.ts'
 
 /** How long an idle session that restarts for a new prompt revision may take to close. */
 const RESTART_GRACE_MS = 5000
@@ -43,7 +40,7 @@ export interface SessionsHost {
   /** Execution environment variables for `ticket`, rendered into its worker's system prompt. */
   environment(ticket: Ticket): Variable[]
   /** Tools to expose to the main session (`ticket === undefined`) or to `ticket`'s worker session `key`. */
-  tools(key: string, ticket?: Ticket): Tool[]
+  tools(key: string, ticket?: Ticket): HostTool[]
 }
 
 /** What `ensure` was last called with for a session, kept so a session that ended or went stale can start again. */
@@ -200,18 +197,18 @@ export class Sessions {
     return ticketId === undefined ? undefined : this.host.store.tickets.get(ticketId)
   }
   /** The tool as the backend exposes it; a worker's tools stop working once its ticket ended, so a person's continuation in its session cannot act for it. */
-  private hostTool(tool: Tool, ticketId?: string): HostTool {
+  private hostTool(tool: HostTool, ticketId?: string): HostTool {
     const { store } = this.host
-    return { name: tool.name, description: tool.description, schema: tool.schema as z.ZodObject<z.ZodRawShape>, execute: async (args, signal) => {
+    return { ...tool, execute: async (args, signal, caller) => {
       const current = ticketId === undefined ? undefined : store.tickets.get(ticketId)
       if (ticketId !== undefined && (!current || !liveTicket(current))) throw new Error('Ticket ended; new work needs a new authorized ticket')
-      return tool.execute(tool.schema.parse(args), signal)
+      return tool.execute(args, signal, caller)
     } }
   }
-  /** The system prompt of `version` for `role`: a revision marker, how host tools are named, the composed role prompt and the ticket's mandate. */
+  /** The system prompt of `version` for `role`: a revision marker, the composed role prompt (whose shared part says how host tools are named) and the ticket's mandate. */
   private systemPrompt(version: PromptVersion, role: 'orchestrator' | 'worker', ticket?: Ticket): string {
     const composed = this.host.prompts.compose(version.config, role, ticket ? this.host.environment(ticket) : undefined)
-    return `[claude-superagent prompt revision ${version.revision}]\nThe host's tools are named ${mcpToolName('<name>')}, for example ${mcpToolName('orchestrator_read')}; where this prompt names a tool without the prefix, use the prefixed one.\n${composed}\n${ticket ? mandateInstructions(ticket.mandate) : ''}`
+    return `[claude-superagent prompt revision ${version.revision}]\n${composed}\n${ticket ? mandateInstructions(ticket.mandate) : ''}`
   }
   /** Records that session `id` starts under `revision`, after the revisions it started under before. */
   private bind(id: string, revision: number): void {

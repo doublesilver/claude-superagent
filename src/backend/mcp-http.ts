@@ -9,7 +9,7 @@ import type { AddressInfo } from 'node:net'
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
 import { CallToolRequestSchema, ErrorCode, ListToolsRequestSchema, McpError } from '@modelcontextprotocol/sdk/types.js'
-import { listTools, MCP_SERVER, parseArgs } from './host-tools.ts'
+import { listTools, MCP_SERVER, parseArgs, toolContent } from './host-tools.ts'
 import type { HostTool, Role, SessionKey } from './types.ts'
 
 /** What a token stands for. */
@@ -19,7 +19,6 @@ interface Registration {
   tools: Map<string, HostTool>
 }
 const text = (value: string) => ({ content: [{ type: 'text' as const, text: value }] })
-const stringify = (value: unknown): string => typeof value === 'string' ? value : JSON.stringify(value ?? null)
 
 /** Loopback MCP endpoint for host tools; tokens come from `register` and die with `unregister`. */
 export class McpHttpHost {
@@ -91,7 +90,7 @@ export class McpHttpHost {
       if (!tool) throw new McpError(ErrorCode.InvalidParams, `unknown tool: ${request.params.name}`)
       const args = parseArgs(tool, request.params.arguments)
       if (!args.ok) return { ...text(args.error), isError: true }
-      try { return text(stringify(await tool.execute(args.value, signal, registration.key))) }
+      try { return { content: toolContent(await tool.execute(args.value, signal, registration.key)) } }
       catch (error) { return { ...text(error instanceof Error ? error.message : String(error)), isError: true } }
     })
     return server

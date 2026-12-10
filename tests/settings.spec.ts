@@ -4,7 +4,7 @@ import { UserError } from '../src/core/index.ts'
 import { Commands } from '../src/infra/commands.ts'
 import { Setup } from '../src/app/setup.ts'
 import { SettingsConflict } from '../src/app/settings.ts'
-import { startRuntime, type Host } from './fixtures/host.ts'
+import { startRuntime, type Host } from './fixtures/runtime.ts'
 
 let h: Host | undefined
 afterEach(async () => { await h?.stop(); h = undefined })
@@ -13,22 +13,11 @@ function deferred<T>() {
   const promise = new Promise<T>(settle => { resolve = settle })
   return { promise, resolve }
 }
-const model = { provider: 'worker-provider', model: 'worker-model' }
 
-it('refuses a save of a block that another save changed during its model or account check, and saves nothing of it', async () => {
+it('refuses a save of a block that another save changed during its account check, and saves nothing of it', async () => {
   h = await startRuntime()
   const { settings, store } = h.runtime
-  const llm = (h.ctx as unknown as { llm: { resolveCallConfig: ReturnType<typeof vi.fn> } }).llm
-  const check = deferred<unknown>()
-  llm.resolveCallConfig.mockImplementationOnce(() => check.promise)
-  const executor = store.settings().executor
-  const revision = store.blockRevision('executor')
-  const slow = settings.save('executor', { ...executor, model, maxWorkers: 5 }, revision, 'panel')
-  await settings.save('executor', { ...executor, maxWorkers: 2 }, revision, 'panel')
-  check.resolve(model)
-  await expect(slow).rejects.toThrow(SettingsConflict)
-  expect(store.settings().executor).toMatchObject({ maxWorkers: 2, model: executor.model })
-  // An account check that a save of the same Source outruns is refused the same way.
+  // An account check that a save of the same Source outruns is refused.
   const accounts = deferred<void>()
   vi.spyOn(Setup.prototype, 'checkAccounts').mockImplementationOnce(() => accounts.promise)
   const github = settings.block('source:github')
@@ -89,13 +78,36 @@ it('records nothing for a pause that changes nothing, refuses a sync while setup
   h = await startRuntime()
   const { settings, store } = h.runtime
   const revision = store.blockRevision('pause')
-  const inject = h.agents.get(h.runtime.masterId)!.inject
-  inject.mockClear()
+  h.deliveries.mockClear()
   expect(await settings.pause(false, 'panel')).toEqual({ paused: false })
   await h.runtime.idle()
-  expect([store.blockRevision('pause'), inject.mock.calls.length, h.runtime.effects.pending('notice')]).toEqual([revision, 0, false])
+  expect([store.blockRevision('pause'), h.injected(h.runtime.masterId).length, h.runtime.effects.pending('notice')]).toEqual([revision, 0, false])
   vi.spyOn(Setup.prototype, 'configured').mockReturnValue(false)
   await expect(settings.sync('feishu')).rejects.toThrow(new UserError('nothingToSync', { source: 'feishu' }))
   vi.mocked(Setup.prototype.configured).mockRestore()
   expect(() => settings.block('source:x')).toThrow(new UserError('unknownBlock', { block: 'source:x' }))
+})
+
+it('saves a role model whose effort an earlier version named, as the nearest effort --effort takes, and refuses a name that reads as a flag', async () => {
+  h = await startRuntime()
+  const { settings, store } = h.runtime
+  const executor = store.settings().executor
+  await settings.save('executor', { ...executor, model: { provider: 'deepseek', model: 'sonnet', reasoningEffort: 'minimal' } }, store.blockRevision('executor'), 'panel')
+  expect(store.settings().executor.model).toEqual({ provider: 'deepseek', model: 'sonnet', reasoningEffort: 'low' })
+  await settings.save('executor', { ...executor, model: { provider: 'p', model: 'opus', reasoningEffort: 'ultra' } }, store.blockRevision('executor'), 'panel')
+  expect(store.settings().executor.model).toEqual({ provider: 'p', model: 'opus', reasoningEffort: 'max' })
+  // An effort no version knows leaves the model's own default.
+  await settings.save('executor', { ...executor, model: { provider: 'p', model: 'haiku', reasoningEffort: 'banana' } }, store.blockRevision('executor'), 'panel')
+  expect(store.settings().executor.model).toEqual({ provider: 'p', model: 'haiku' })
+  await expect(settings.save('eval', { ...store.settings().eval, model: { provider: 'p', model: '--dangerously-skip-permissions' } }, store.blockRevision('eval'), 'panel'))
+    .rejects.toThrow(new UserError('modelUnavailable', { block: 'eval', error: '"--dangerously-skip-permissions" is not a model name' }))
+})
+
+it('migrates a legacy effort saved before the port when it starts, so a session starts on it instead of failing', async () => {
+  h = await startRuntime(store => {
+    const saved = store.settings()
+    store.saveSettings({ ...saved, eval: { ...saved.eval, model: { provider: 'deepseek', model: 'opus', reasoningEffort: 'minimal' } } })
+  })
+  expect(h.runtime.store.settings().eval.model).toEqual({ provider: 'deepseek', model: 'opus', reasoningEffort: 'low' })
+  expect(h.specs.get(h.runtime.masterId)).toMatchObject({ model: 'opus', effort: 'low' })
 })

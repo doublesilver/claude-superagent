@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Install as the dedicated user: ~/Library/LaunchAgents/kr.ingstory.claude-superagent.plist. Replace the paths (user superagent, checkout ~/claude-superagent) and the PATH
+     entries with the directories of node, claude, gh and git. launchd does not expand ~ or $HOME. No secrets belong here. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>kr.ingstory.claude-superagent</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/node</string>
+    <string>/Users/superagent/claude-superagent/lib/main.js</string>
+    <string>--config</string>
+    <string>/Users/superagent/.config/claude-superagent/config.json</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>/Users/superagent/claude-superagent</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/Users/superagent/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>StandardOutPath</key>
+  <string>/Users/superagent/Library/Logs/claude-superagent/stdout.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/superagent/Library/Logs/claude-superagent/stderr.log</string>
+</dict>
+</plist>

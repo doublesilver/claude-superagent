@@ -1,0 +1,9 @@
+{
+  "stateDir": "/Users/superagent/Library/Application Support/claude-superagent",
+  "port": 4317,
+  "backend": "cli",
+  "claudePath": "claude",
+  "models": { "orchestrator": "opus", "worker": "sonnet" },
+  "limits": { "promptMaxChars": 100000, "admissionContextMaxPages": 10, "admissionContextTimeoutMs": 15000 },
+  "sources": { "feishu": { "enabled": false } }
+}

@@ -1,16 +1,15 @@
-import { Context } from '@deepseek-ai/cordis'
-import { bindScopeParent } from '@deepseek-ai/dsh-scope'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest'
-import type { UserMessage } from '@deepseek-ai/dsh-llm'
-import { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { Runtime } from '../src/app/runtime.ts'
-import { jobRegistry } from './fixtures/host.ts'
+import { HeldBackend, TEST_ENVIRONMENT, callApi, createRuntime, recordBackend, scriptedSubprocess, setupAnswers, type Answers } from './fixtures/runtime.ts'
+import type { Subprocess } from '../src/infra/subprocess.ts'
+import { bashHook } from '../src/backend/sdk.ts'
+import { CLAUDE_MINIMUM } from '../src/app/setup.ts'
 import { evalsHealth } from '../src/app/views/overview.ts'
-import { mandateInstructions } from '../src/executor/dsh.ts'
+import { mandateInstructions } from '../src/executor/claude.ts'
 import { masterPrompt } from '../src/app/context.ts'
 import { reference, testMachine } from './fixtures/deployment.ts'
 import type { Machine } from '../src/deployment.ts'
@@ -39,30 +38,35 @@ let runtime: Runtime
 const viewsOf = (value: Runtime) => ({ store: value.store, sources: value.sources, links: value.links() })
 const overviewOf = (value: Runtime) => overview(viewsOf(value), value.health, policyVersion(value.store.settings()), executorLoad(value.store, value.executor.activeCount()), value.setupProblem ?? value.feishuProblem)
 let directory: string
-let controller: { create: ReturnType<typeof vi.fn>; selectModel: ReturnType<typeof vi.fn>; resolveAgent: ReturnType<typeof vi.fn>; rename: ReturnType<typeof vi.fn>; prompt: ReturnType<typeof vi.fn>; inspect: ReturnType<typeof vi.fn> }
-type RegisteredTool = { name: string; output: { render: (args: unknown, result: unknown) => unknown }; execute: (args: unknown, execution: { signal: AbortSignal }) => Promise<unknown> }
-let tools: Map<string, Map<string, RegisteredTool>>
-type Section = { name: string; text: (context: { signal?: AbortSignal }) => string; interpolate?: boolean }
-let sections: Map<string, Section>
-type Guard = (execution?: { name: string; arguments: unknown }) => string | undefined
-let guards: Map<string, Guard>
-let restricts: Map<string, unknown[]>
-type HttpHandler = (req: unknown, res: unknown) => Promise<void>
-let http: HttpHandler
-async function api(method: string, path: string): Promise<{ status: number; body: unknown }> {
-  let status = 0, text = ''
-  const req = { method, url: `/orchestrator/api/${path}`, headers: { host: '127.0.0.1:3082', 'x-orchestrator-request': '1' } }
-  await http(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
-  return { status, body: JSON.parse(text) }
-}
-let agents: Map<string, { id: string; status: string; inbox: { nextTurn: UserMessage[]; nextStep: UserMessage[] }; cancel: ReturnType<typeof vi.fn>; inject: ReturnType<typeof vi.fn> }>
+/** The backend every Runtime of a spec runs on (restarts too); a session's turn stays open until `endTurn`. */
+let backend: HeldBackend
+let recorded: ReturnType<typeof recordBackend>
+/** The host tools each session got, by session key. */
+let tools: ReturnType<typeof recordBackend>['tools']
+/** Every message sent to a session; `relays` parses those that wake it, `injected` lists the notices. */
+let deliveries: ReturnType<typeof recordBackend>['deliveries']
+const relays = (sessionId: string) => recorded.relays(sessionId)
+const injected = (sessionId: string) => recorded.injected(sessionId)
+/** The system prompt the session of `sessionId` last started with. */
+const promptOf = (sessionId: string) => recorded.specs.get(sessionId)!.systemPrompt.text
+/** Undefined while `sessionId`'s host tools work, else why they refuse (a worker's stop once its ticket ended). */
+const guard = (sessionId: string) => recorded.runTool(sessionId, 'orchestrator_read', { resource: 'prompts/current' }).then(() => undefined, (error: Error) => error.message)
+/** The system prompt the main Session gets when it next starts. */
+const nextPrompt = () => runtime.prompts.compose(runtime.prompts.current().config, 'orchestrator')
+/** The session handle of `sessionId`, its `interrupt` and `close` spied. */
+const handleOf = (sessionId: string) => recorded.handles.get(sessionId)!
+async function api(method: string, path: string): Promise<{ status: number; body: unknown }> { return callApi(runtime, method, path) }
 const runTool = async (sessionId: string, name: string, args: unknown) => {
-  const tool = tools.get(sessionId)?.get(name)
-  if (!tool) throw new Error(`Tool ${name} is not registered for ${sessionId}`)
-  const output = await tool.execute(args, { signal: new AbortController().signal })
+  const output = await recorded.runTool(sessionId, name, args)
   expect(JSON.parse(JSON.stringify(output))).toStrictEqual(output)
   await runtime.idle()
   return output as Record<string, unknown>
+}
+/** Ends the open turn of `sessionId` the way `outcome` says, as its model does, and lets the Runtime react. */
+async function endTurn(sessionId: string, outcome: Parameters<HeldBackend['release']>[1] = {}) {
+  if (!backend.release(sessionId, outcome)) throw new Error(`No turn of ${sessionId} is open`)
+  await vi.waitFor(() => { expect(backend.get(sessionId)?.status()).not.toBe('running') })
+  await runtime.idle()
 }
 function subscribe(ticketId: string, ref: { source: string; id: string }): void {
   const key = threadKey(ref)
@@ -74,25 +78,15 @@ async function receive(trigger: Trigger, target = runtime) {
   await target.idle()
   return result
 }
-let services: Record<string, unknown>
-/** DSH's job registry the Runtime's Executor reads its workers' shell jobs from. */
-let jobs: ReturnType<typeof jobRegistry>
 /** What worker commands of the startup checks print, by argv; an Error makes the command fail with its message. */
-let answers: Record<string, string | Error>
+let answers: Answers
 /** Stand-in CLIs on disk, since setup finds executables before it runs them: the agent's, the merge account's and the Feishu bot's. */
 const AGENT = () => join(directory, 'agent-gh')
 const OTHER = () => join(directory, 'other-gh')
 const BOT = () => join(directory, 'lark-bot')
 const HELPERS = 'git config -z --show-origin --get-all credential.https://github.com.helper'
 const SCOPED = 'git config -z --show-scope --get-regexp ^(credential\\..*|http\\..*extraheader)$'
-const subprocess = { spawn: vi.fn((spec: { argv: readonly string[] }) => {
-  // Strip leading `env` and `KEY=VALUE` arguments before looking up the command response.
-  const argv = [...spec.argv]
-  while (argv[0] === 'env' || /^[A-Z_]+=/.test(argv[0] ?? '')) argv.shift()
-  const answer = answers[argv.join(' ')] ?? ''
-  const reader = (text: string) => ({ readFrom: () => ({ text, nextOffset: text.length, lossy: false }) })
-  return { done: Promise.resolve({ exitCode: answer instanceof Error ? 1 : 0, signal: null }), collected: { stdout: reader(answer instanceof Error ? '' : answer), stderr: reader(answer instanceof Error ? answer.message : '') } }
-}) }
+const subprocess = scriptedSubprocess(() => answers)
 /** Source account overrides for test setup; `feishu: null` disables the Feishu source. */
 interface Accounts { github?: Record<string, unknown>; feishu?: Record<string, unknown> | null }
 function seed(store: Store, accounts: Accounts = {}): void {
@@ -102,18 +96,15 @@ function seed(store: Store, accounts: Accounts = {}): void {
   store.saveSettings(SettingsSchema.parse({ ...settings, sources: { ...others, github: { enabled: true, config: { repository: 'acme/widgets', cli: AGENT(), ...accounts.github } }, ...feishu ? { feishu: { enabled: true, config: feishu } } : {} } }))
 }
 let restarts: ReturnType<typeof vi.fn<() => void>>
+/** A Runtime of this spec's state directory, on its backend and subprocess. */
+const runtimeOf = (machine: Partial<Machine> = {}) => createRuntime({ backend, subprocess: subprocess as unknown as Subprocess,
+  machine: testMachine({ stateDir: directory, ...machine }), restart: restarts })
 async function restart(machine: Partial<Machine> = {}, accounts: Accounts = {}): Promise<Runtime> {
   await runtime.stop()
   const store = new Store(join(directory, 'orchestrator.sqlite')); seed(store, accounts); store.close()
-  const ctx = new Context()
-  for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
-  runtime = new Runtime(ctx, testMachine({ stateDir: directory, ...machine }), restarts)
+  runtime = runtimeOf(machine)
   return runtime
 }
-let deliveries: ReturnType<typeof vi.fn<(request: { sessionId: string; mode: 'queue' | 'steer'; id: string; text: string }) => void>>
-const relays = (sessionId: string) => deliveries.mock.calls.map(([call]) => call).filter(call => call.sessionId === sessionId).map(call => {
-  try { return JSON.parse(call.text) as Record<string, unknown> } catch { return { text: call.text } as Record<string, unknown> }
-})
 const MEMBER = 'ou_alice'
 const CHAT = 'oc_team'
 function feishu(id: string, text: string, overrides: Record<string, unknown> = {}): Trigger {
@@ -140,81 +131,24 @@ beforeEach(async () => {
   vi.spyOn(Commands.prototype, 'lark').mockResolvedValue({ users: [{ member_id: MEMBER, name: 'Alice' }], has_more: false })
   vi.spyOn(Commands.prototype, 'git').mockResolvedValue('')
   vi.spyOn(Commands.prototype, 'run').mockResolvedValue('{"ok":true,"data":{}}')
+  subprocess.spawn.mockClear()
   restarts = vi.fn()
-  answers = {
-    [`git -C ${directory} rev-parse --show-toplevel`]: `${directory}\n`,
-    [`git -C ${directory} remote get-url --push origin`]: 'https://github.com/acme/widgets.git\n',
-    [`${AGENT()} api user`]: '{"login":"agent-bot","id":7}', [`${AGENT()} api repos/acme/widgets --jq {name: .full_name, push: .permissions.push}`]: '{"name":"acme/widgets","push":true}\n',
-    [`${OTHER()} api user`]: '{"login":"agent-bot","id":7}', [`${OTHER()} api repos/acme/widgets --jq {name: .full_name, push: .permissions.push}`]: '{"name":"acme/widgets","push":true}\n',
-    [`${BOT()} auth status`]: JSON.stringify({ appId: 'cli_bot', brand: 'feishu', identities: { bot: { status: 'ready' } } }),
-    [`${BOT()} config strict-mode`]: 'strict-mode: bot (source: profile)',
-    [`${BOT()} api GET /open-apis/bot/v3/info --as bot --format ndjson`]: '{"bot":{"open_id":"ou_bot"},"code":0,"msg":"ok"}',
-    [HELPERS]: `file:${workerGitConfig(directory)}\0${credentialHelper(AGENT())}\0`,
-    [SCOPED]: `global\0credential.helper\n\0global\0credential.https://github.com.helper\n${credentialHelper(AGENT())}\0`,
-  }
-  const ctx = new Context()
-  agents = new Map()
-  tools = new Map()
-  sections = new Map()
-  guards = new Map()
-  restricts = new Map()
-  deliveries = vi.fn()
-  controller = {
-    create: vi.fn(async ({ sessionId, agentPreset }) => {
-      if (agents.has(sessionId)) return
-      const agentCtx = new Context()
-      const preset = {}
-      const inherited = ['bash', 'read', 'read_image', 'skill', 'job_output', 'job_list', 'job_kill', 'grep', 'web_search',
-        'ask_user_question', 'plugin_manager', 'schedule_create', 'create_goal', 'session_create', 'session_send_message', 'feishu_doc_edit']
-      const sessionTools = new Map<string, RegisteredTool>()
-      tools.set(sessionId, sessionTools)
-      agentCtx.reflect.provide('tools', { register: (tool: RegisteredTool) => { sessionTools.set(tool.name,
-        tool); return () => sessionTools.delete(tool.name) },
-        // Preset tools are inherited; subagent is registered on the agent itself and cannot be named by restrict.
-        get: (name: string, scope?: object) => {
-          const own = scope === agents.get(sessionId)
-          return (scope === preset || own) && inherited.includes(name) || own && name === 'subagent' ? { name } : undefined
-        },
-        restrict: vi.fn((rule: { allow: string[] }) => {
-          if (rule.allow.some(name => !inherited.includes(name))) throw new Error('Restriction names a non-inherited tool')
-          restricts.set(sessionId, [...restricts.get(sessionId) ?? [], rule]); return () => {}
-        }),
-        guard: vi.fn((check: Guard) => { guards.set(sessionId, check); return () => {} }) })
-      agentCtx.reflect.provide('skills', { register: () => () => {} })
-      agentCtx.reflect.provide('systemPrompt', { section: (spec: Section) => { sections.set(sessionId, spec); return () => {} } })
-      const inbox = { nextTurn: [] as UserMessage[], nextStep: [] as UserMessage[],
-        // A pending message taken out, as DSH's inbox does by its id.
-        remove: (id: string) => [inbox.nextTurn, inbox.nextStep].some(list => {
-          const at = list.findIndex(message => message.id === id)
-          if (at >= 0) list.splice(at, 1)
-          return at >= 0
-        }) }
-      const modelEvents: { type: string; data: unknown }[] = []
-      const deliver = (mode: 'queue' | 'steer') => vi.fn((message: UserMessage) => {
-        inbox[mode === 'queue' ? 'nextTurn' : 'nextStep'].push(message)
-        deliveries({ sessionId, mode, id: message.id, text: message.content.map(block => block.type === 'text' ? block.text : '').join('') })
-        agents.get(sessionId)!.status = 'running'
-      })
-      agents.set(sessionId, { id: sessionId, ctx: agentCtx, inbox, followup: deliver('queue'), steer: deliver('steer'), status: 'idle', inject: vi.fn(), session: { id: sessionId, header: { agentPreset }, snapshotEvents: () => modelEvents, requestHeader: () => undefined, append: vi.fn((type: string, data: unknown) => { modelEvents.push({ type, data }) }) }, cancel: vi.fn(), whenIdle: async () => {} } as never)
-      bindScopeParent(agents.get(sessionId)!, preset)
-    }),
-    selectModel: vi.fn(async () => {}), resolveAgent: vi.fn(async id => agents.has(id) ? { agent: agents.get(id) } : { error: { code: 'session/not-found' } }), rename: vi.fn(async () => {}),
-    prompt: vi.fn(() => { throw new Error('Plugin delivery must not use user RPC') }),
-    inspect: vi.fn(async () => ({ events: [] })),
-  }
-  jobs = jobRegistry()
-  services = { agents, llm: { resolveCallConfig: vi.fn(async value => value) }, sessionController: controller, sessionPersistence: { flush: vi.fn(async () => {}), open: vi.fn(async () => ({ read: async () => ({ events: [] }), [Symbol.asyncDispose]: async () => {} })) }, workspaceRegistry: { create: async (cwd: string) => ({ id: cwd }) }, permissionPresets: { set: () => {} }, subprocess, webServer: { host: '127.0.0.1', port: 3082, register: (route: { handler: HttpHandler }) => { http = route.handler; return () => {} } }, jobs: jobs.service }
-  for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
+  answers = { ...setupAnswers(directory, AGENT(), BOT()),
+    [`${OTHER()} api user`]: '{"login":"agent-bot","id":7}', [`${OTHER()} api repos/acme/widgets --jq {name: .full_name, push: .permissions.push}`]: '{"name":"acme/widgets","push":true}\n' }
+  backend = new HeldBackend()
+  recorded = recordBackend(backend)
+  tools = recorded.tools
+  deliveries = recorded.deliveries
   for (const cli of [AGENT(), OTHER(), BOT()]) writeFileSync(cli, '#!/bin/sh\n', { mode: 0o755 })
   const store = new Store(join(directory, 'orchestrator.sqlite')); seed(store); store.close()
-  runtime = new Runtime(ctx, testMachine({ stateDir: directory }), restarts)
+  runtime = runtimeOf()
   await runtime.ready
   // Source kinds are normally registered by plugins that are not loaded in unit tests.
   runtime.sources.register(feishuKind); runtime.sources.register(githubKind)
   runtime.store.saveSettings({ ...runtime.store.settings(), policy: { ...runtime.store.settings().policy, sources: { feishu: { allowed: [{ id: MEMBER, name: 'Alice' }], syncChat: CHAT }, github: { allowed: [{ id: 'alice' }] } } }, eval: { ...runtime.store.settings().eval, mode: 'auto' }, sources: { github: { enabled: true, config: { repository: 'acme/widgets', cli: AGENT() } }, feishu: { enabled: true, config: { cli: BOT(), chats: [{ chatId: CHAT, listen: 'all' }], directMessages: true } } } })
   deliveries.mockClear()
 })
-afterEach(async () => { expect(controller.prompt).not.toHaveBeenCalled(); await runtime?.stop(); vi.restoreAllMocks(); rmSync(directory, { recursive: true, force: true }) })
+afterEach(async () => { await runtime?.stop(); vi.restoreAllMocks(); rmSync(directory, { recursive: true, force: true }) })
 
 it('relays an explicit member mention as a candidate and creates the ticket, acknowledgement, subscription and worker on accept', async () => {
   const { trigger, ticket, sessionId } = await acceptedTicket()
@@ -306,7 +240,7 @@ it('accepts silently under a rule that says so, gives the worker the rule proced
   const ticket = runtime.store.tickets.get((accepted.ticket as { ticket_id: string }).ticket_id)!
   expect(runtime.store.replyStatus(key('ack', trigger.id))).toBeUndefined()
   await runtime.idle()
-  expect(sections.get(`worker-${ticket.id}`)!.text({})).toContain(mandateInstructions({ strength: 'inferred' }))
+  expect(promptOf(`worker-${ticket.id}`)).toContain(mandateInstructions({ strength: 'inferred' }))
   expect(await runTool(`worker-${ticket.id}`, 'orchestrator_read', { resource: `ticket/${ticket.id}/assignment` })).toMatchObject({ text: expect.stringContaining('沉默地复现和修复 (silent-bugfix): Reproduce minimally first; accept silently.') })
   await expect(runTool(runtime.masterId, 'orchestrator_reply', { ticket_id: ticket.id, purpose: 'result', text: 'x' })).rejects.toThrow('not ready')
   await runTool(`worker-${ticket.id}`, 'orchestrator_report', { state: 'blocked', summary: 'needs a decision' })
@@ -345,7 +279,7 @@ it('records worker reports, binds the task PR, ends the ticket on ready without 
   // The ended ticket keeps its Subscription to the PR, so a later human comment there resumes it.
   expect(runtime.store.threads.get('github:42')?.subscriptions).toEqual([ticket.id])
   // Its worker's last word was its ready report, so its turn is not cancelled: it ends it itself.
-  expect(agents.get(sessionId)!.cancel).not.toHaveBeenCalled()
+  expect(handleOf(sessionId).interrupt).not.toHaveBeenCalled()
   const notice = runtime.store.receipts.waiting().find(item => item.kind === 'notice')
   expect(notice ?? runtime.store.replyStatus(key('pr-terminal', '42', 'feishu', JSON.stringify({ chatId: CHAT, messageId: 'om_1' }), 'merged'))).toBeTruthy()
 })
@@ -386,7 +320,7 @@ it('stops a ticket on a person\'s instruction for good, and resumes an ended one
   const stopped = runtime.store.tickets.get(ticket.id)!
   expect(stopped.ended).toEqual({ at: expect.any(String), by: 'human', outcome: 'stopped' })
   expect(stopped.assignments[0]).not.toHaveProperty('endedReason')
-  expect(agents.get(sessionId)!.cancel).toHaveBeenCalledWith({ kind: 'user' }, { keepInbox: false })
+  expect(handleOf(sessionId).interrupt).toHaveBeenCalled()
   // A stop withdraws the mandate: later messages wait as context, and only new work restarts it.
   const guest = feishu('6', '继续吧', { mentions: [], root_id: 'om_1', sender_id: 'ou_guest' })
   await receive(guest)
@@ -561,7 +495,7 @@ it('projects read models for the management page and removes thread subscription
     revision: expect.any(Number), value: expect.objectContaining({ enabled: true }) })]), blocks: { policy: { revision: expect.any(Number) } } })
   expect((await api('POST', `threads/${encodeURIComponent(threadKeyValue)}/unsubscribe`)).body).toMatchObject({ removed: true })
   expect(threadList(viewsOf(runtime), 'subscribed', 0, 20).items).toEqual([])
-  expect(agents.get(runtime.masterId)!.inject).toHaveBeenCalled()
+  expect(injected(runtime.masterId).length).toBeGreaterThan(0)
 })
 
 it('lets an Executor drop only its own ticket from a thread it finds unrelated, but not the thread it started on or its pull request\'s', async () => {
@@ -570,11 +504,10 @@ it('lets an Executor drop only its own ticket from a thread it finds unrelated, 
   // An attached thread that turns out to be about something else, which another ticket also follows.
   const attached = { source: 'feishu', id: 'oc_side:om_side' }
   subscribe(ticket.id, attached); subscribe(other.ticket.id, attached)
-  const inject = agents.get(runtime.masterId)!.inject
-  vi.mocked(inject).mockClear()
+  deliveries.mockClear()
   expect(await runTool(sessionId, 'orchestrator_thread_unrelated', { thread: 'feishu:oc_side:om_side', reason: 'It discusses the login page, not this regression.' })).toEqual({ removed: true, thread: 'feishu:oc_side:om_side' })
   expect(runtime.store.threads.get('feishu:oc_side:om_side')!.subscriptions).toEqual([other.ticket.id])
-  await vi.waitFor(() => expect(JSON.stringify(vi.mocked(inject).mock.calls)).toContain('thread_unrelated'))
+  await vi.waitFor(() => expect(JSON.stringify(injected(runtime.masterId))).toContain('thread_unrelated'))
   await expect(runTool(sessionId, 'orchestrator_thread_unrelated', { thread: 'feishu:oc_side:om_side', reason: 'again' })).rejects.toThrow('does not follow that thread')
   await expect(runTool(sessionId, 'orchestrator_thread_unrelated', { thread: threadKey(trigger.threads[0]!), reason: 'no' })).rejects.toThrow('the ticket started on')
   runtime.engine.bindThread(ticket.id, { source: 'github', id: '7' }, true)
@@ -674,7 +607,7 @@ it('retries only a failed, blocked or undelivered ticket with a new assignment, 
   await runTool(`worker-${ticket.id}`, 'orchestrator_report', { state: 'failed', summary: 'LlmError: offline' })
   expect(waitsForPerson(runtime.store.tickets.get(ticket.id)!)).toBe(true)
   // A person may continue a failed worker in its Session; only an ended Ticket locks its tools.
-  expect(guards.get(`worker-${ticket.id}`)!()).toBeUndefined()
+  expect(await guard(`worker-${ticket.id}`)).toBeUndefined()
   const retried = await runtime.engine.retryTicket(ticket.id)
   await runtime.idle()
   expect(waitsForPerson(runtime.store.tickets.get(ticket.id)!)).toBe(false)
@@ -685,7 +618,9 @@ it('retries only a failed, blocked or undelivered ticket with a new assignment, 
   expect(relays(`worker-${ticket.id}`).at(-1)).toEqual({ ticket_id: ticket.id, assignment: 2, note: expect.stringContaining('A person retried this ticket') })
   // A Session someone deleted gets the whole first message again with the next Assignment.
   runtime.store.atomic(() => { runtime.engine.report(ticket.id, { state: 'failed', summary: 'LlmError: offline' }) })
-  agents.delete(`worker-${ticket.id}`)
+  await restart()
+  await runtime.ready
+  runtime.store.delete(KV.sessions.delivered(`worker-${ticket.id}`))
   runtime.engine.retryTicket(ticket.id)
   await runtime.idle()
   expect(relays(`worker-${ticket.id}`).at(-1)).toMatchObject({ ticket_id: ticket.id, title: '修复回归', trigger: expect.objectContaining({ text: '@bot 修一下回归' }) })
@@ -748,7 +683,7 @@ it('queues a requeued trigger visibly and tells the orchestrator', async () => {
   runtime.store.saveSettings({ ...runtime.store.settings(), paused: true })
   expect(runtime.engine.reevaluate(stranger.id)).toBe(true)
   expect(threadDetail(viewsOf(runtime), 'github:8', undefined, 50)!.timeline[0]!.disposition).toMatchObject({ queued: true })
-  await vi.waitFor(() => expect(agents.get(runtime.masterId)!.inject).toHaveBeenCalled())
+  await vi.waitFor(() => expect(injected(runtime.masterId).length).toBeGreaterThan(0))
 })
 
 it('asks a question where the human message that raised it was written, not in the ticket\'s original conversation', async () => {
@@ -814,20 +749,20 @@ it('waits for setup without the agent\'s GitHub CLI: the panel works, and nothin
   const { ticket, sessionId } = await acceptedTicket()
   await runTool(sessionId, 'orchestrator_report', { state: 'failed', summary: 'crashed' })
   expect(() => runtime.checkSetup()).toThrow('Setup is complete')
-  controller.create.mockClear(); deliveries.mockClear()
+  vi.mocked(backend.open).mockClear(); deliveries.mockClear()
   const next = await restart({}, { github: { cli: '' } })
   await next.ready
   expect(next.configured()).toBe(false)
   expect(next.setupProblem).toEqual({ place: 'github', code: 'agentCliUnset', values: {}, detail: 'The agent GitHub CLI is not set.' })
   expect(next.health.runtime).toMatchObject({ state: 'paused', code: 'setupPending' })
-  expect(() => next.deployment).toThrow('dsh-superagent is waiting for setup: The agent GitHub CLI is not set.')
+  expect(() => next.deployment).toThrow('claude-superagent is waiting for setup: The agent GitHub CLI is not set.')
   expect((await api('GET', 'state')).body).toMatchObject({ setup: { problem: { place: 'github' }, accounts: null, machine: { stateDir: directory } } })
   expect(overviewOf(next).problems[0]).toEqual({ kind: 'setup', ...next.setupProblem })
   await receive(feishu('30', '@bot 修一下'), next)
   // A retry waits for setup instead of launching a worker that cannot run, and no report reaches the orchestrator.
   await next.engine.retryTicket(ticket.id)
   expect(next.store.tickets.get(ticket.id)!.assignments.map(item => item.state)).toEqual(['ended', 'pending'])
-  expect(controller.create).not.toHaveBeenCalled()
+  expect(backend.open).not.toHaveBeenCalled()
   expect(deliveries).not.toHaveBeenCalled()
   // A save that changes nothing records nothing; any other save runs setup again, since it may be the fix, and so does a
   // check after a fix outside dsh-superagent.
@@ -1023,8 +958,8 @@ it('tells both roles the execution environment through a generated prompt sectio
   // The main Session's Policy section follows it.
   expect(preview.orchestrator).toContain(`${section.text}\n\n## Policy`)
   const { ticket, sessionId } = await acceptedTicket()
-  expect(sections.get(sessionId)!.text({})).toContain(`- DSH_SUPERAGENT_DIR = ${JSON.stringify(ticket.execution!.directory)}`)
-  expect(sections.get(runtime.masterId)!.text({})).not.toContain('DSH_SUPERAGENT_DIR')
+  expect(promptOf(sessionId)).toContain(`- DSH_SUPERAGENT_DIR = ${JSON.stringify(ticket.execution!.directory)}`)
+  expect(promptOf(runtime.masterId)).not.toContain('DSH_SUPERAGENT_DIR')
   const next = await restart({}, { feishu: null })
   await next.ready
   expect(Object.keys(next.prompts.preview(next.prompts.current().config).skills)).not.toContain('feishu')
@@ -1033,16 +968,21 @@ it('tells both roles the execution environment through a generated prompt sectio
 it('lets a worker read the prompt version it works under and the ones it worked under before, also after a restart, and no other', async () => {
   const { sessionId } = await acceptedTicket()
   const save = () => { const { config, revision } = runtime.prompts.current(); return runtime.prompts.save({ ...config, delivery: `${config.delivery}.` }, revision, 'panel').revision }
-  // A model request reads the system prompt, which binds the Session to the version current then.
-  const request = () => sections.get(sessionId)!.text({ signal: new AbortController().signal })
+  // A session binds to the version current when its process starts: its turn ends, and the next message restarts it on that version.
+  let requests = 0
+  const request = async () => {
+    if (backend.holding(sessionId)) await endTurn(sessionId)
+    await runtime.sessions.prompt(sessionId, `request-${++requests}`, 'next', 'queue')
+    await runtime.idle()
+  }
   const read = (resource: string) => runTool(sessionId, 'orchestrator_read', { resource })
   const first = save(), second = save()
-  request()
+  await request()
   await expect(read(`prompts/${first}`)).rejects.toThrow('inaccessible prompt version')
   const third = save()
   // Until its next request it works under the version it read; after it, it may still read that one.
   expect(await read('prompts/current')).toMatchObject({ resource: `prompts/${second}` })
-  request()
+  await request()
   expect(await read('prompts/current')).toMatchObject({ resource: `prompts/${third}` })
   expect(await read(`prompts/${second}`)).toMatchObject({ resource: `prompts/${second}` })
   expect(runtime.sessions.status().sessions).toContainEqual({ sessionId, revision: third })
@@ -1058,9 +998,7 @@ it('passes team text with template braces to every Session literally, without re
   runtime.prompts.save({ ...current.config, delivery }, current.revision, 'panel')
   const { sessionId } = await acceptedTicket()
   for (const id of [runtime.masterId, sessionId]) {
-    const section = sections.get(id)!
-    const text = renderPrompt({ sections: [{ name: section.name, text: section.text({}), interpolate: section.interpolate }], contexts: [], tools: [], variables: {} })
-    expect(text).toContain(delivery)
+    expect(promptOf(id)).toContain(delivery)
   }
 })
 
@@ -1299,17 +1237,11 @@ it('reports a dropped acknowledgement as dropped, with its Ticket on the Source 
 })
 
 it('refuses a settings save with an unknown model or a Source kind that is not installed, an oversized prompt, an unknown revision and a malformed path with 4xx', async () => {
-  const request = async (method: string, path: string, body?: unknown) => {
-    let status = 0, text = ''
-    const chunks = body === undefined ? [] : [Buffer.from(JSON.stringify(body))]
-    const req = { method, url: `/orchestrator/api/${path}`, headers: { host: '127.0.0.1:3082', 'x-orchestrator-request': '1' }, async *[Symbol.asyncIterator]() { yield* chunks } }
-    await http(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
-    return { status, body: JSON.parse(text) as Record<string, unknown> }
-  }
-  vi.mocked(services.llm as { resolveCallConfig: ReturnType<typeof vi.fn> }).resolveCallConfig.mockRejectedValueOnce(new Error('unknown provider nowhere'))
-  const evalBlock = { ...runtime.store.settings().eval, model: { provider: 'nowhere', model: 'x' } }
+  const request = (method: string, path: string, body?: unknown) => callApi(runtime, method, path, body)
+  // Any alias or model id may name a model; a name `--model` would read as another flag is not one.
+  const evalBlock = { ...runtime.store.settings().eval, model: { provider: 'anthropic', model: '-x' } }
   expect(await request('PUT', 'settings/eval', { value: evalBlock, revision: runtime.store.blockRevision('eval') }))
-    .toMatchObject({ status: 400, body: { code: 'modelUnavailable', values: { block: 'eval', error: 'unknown provider nowhere' } } })
+    .toMatchObject({ status: 400, body: { code: 'modelUnavailable', values: { block: 'eval', error: '"-x" is not a model name' } } })
   const stored = runtime.store.settings()
   runtime.store.saveSettings({ ...stored, sources: { ...stored.sources, slack: { enabled: false, config: {} } } })
   expect(await request('PUT', 'settings/source:slack', { value: { enabled: true, config: {} }, revision: 0 }))
@@ -1347,7 +1279,7 @@ it('tells the main Session of each requeue of the same Trigger', async () => {
   const stranger = commentTrigger({ id: 4, body: 'still wrong', user: { login: 'someone' }, html_url: 'https://github.com/acme/widgets/pull/8#issuecomment-4', created_at: '2026-09-09T00:00:00Z' },
     { number: 8, isPr: true, url: 'https://github.com/acme/widgets/pull/8' }, 'conversation', 'agent-bot')
   await receive(stranger)
-  const requeued = () => agents.get(runtime.masterId)!.inject.mock.calls.filter(([message]) => JSON.stringify(message).includes('trigger_requeued')).length
+  const requeued = () => injected(runtime.masterId).filter(message => message.text.includes('trigger_requeued')).length
   expect(runtime.engine.reevaluate(stranger.id)).toBe(true)
   await runtime.idle()
   expect(runtime.engine.reevaluate(stranger.id)).toBe(true)
@@ -1370,9 +1302,7 @@ it('refuses a second process on the same state directory before it opens the dat
   const db = new DatabaseSync(join(directory, 'orchestrator.sqlite'))
   db.prepare("UPDATE kv SET value='10' WHERE key='schema'").run()
   db.close()
-  const ctx = new Context()
-  for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
-  expect(() => new Runtime(ctx, testMachine({ stateDir: directory }), vi.fn())).toThrow(/already being held/)
+  expect(() => runtimeOf()).toThrow(/already being held/)
   expect(runtime.store.get(KV.store.schema)).toBe(10)
   runtime.store.set(KV.store.schema, SCHEMA_VERSION)
 })
@@ -1381,13 +1311,7 @@ it('applies a changed prompt size limit to the next save and request without a r
   const limit = reference(100000)
   const next = await restart({ promptMaxChars: limit })
   await next.ready
-  const put = async (config: unknown) => {
-    let status = 0, text = ''
-    const chunks = [Buffer.from(JSON.stringify({ config, baseRevision: next.prompts.current().revision }))]
-    const req = { method: 'PUT', url: '/orchestrator/api/prompts', headers: { host: '127.0.0.1:3082', 'x-orchestrator-request': '1' }, async *[Symbol.asyncIterator]() { yield* chunks } }
-    await http(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
-    return { status, body: JSON.parse(text) as Record<string, unknown> }
-  }
+  const put = (config: unknown) => callApi(next, 'PUT', 'prompts', { config, baseRevision: next.prompts.current().revision })
   const config = next.prompts.current().config
   const size = JSON.stringify(config).length
   expect(await put({ ...config, delivery: 'x'.repeat(size) })).toMatchObject({ status: 200 })
@@ -1406,13 +1330,12 @@ it('releases the database and the state directory lock when it fails to start, s
   const db = new DatabaseSync(join(directory, 'orchestrator.sqlite'))
   db.prepare("UPDATE kv SET value='99' WHERE key='schema'").run()
   db.close()
-  const context = () => { const ctx = new Context(); for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service); return ctx }
-  expect(() => new Runtime(context(), testMachine({ stateDir: directory }), vi.fn())).toThrow('Unsupported orchestrator database version 99')
+  expect(() => runtimeOf()).toThrow('Unsupported orchestrator database version 99')
   const fixed = new DatabaseSync(join(directory, 'orchestrator.sqlite'))
   fixed.prepare('UPDATE kv SET value=? WHERE key=?').run(String(SCHEMA_VERSION), 'schema')
   fixed.close()
   // A lock kept by the failed start would make this throw that the lock is already held.
-  runtime = new Runtime(context(), testMachine({ stateDir: directory }), vi.fn())
+  runtime = runtimeOf()
   await runtime.ready
   expect(runtime.store.get(KV.store.schema)).toBe(SCHEMA_VERSION)
 })
@@ -1437,20 +1360,14 @@ it('tells the conversation that the PR merged when work a restart recovered ends
   expect(runtime.store.tickets.get(ticket.id)!.ended).toMatchObject({ outcome: 'merged' })
   expect(runtime.store.replyStatus(id)).toBeDefined()
   // The report that ended the ticket was the worker's own: its turn is not cancelled inside that tool call.
-  expect(agents.get(sessionId)!.cancel).not.toHaveBeenCalled()
+  expect(handleOf(sessionId).interrupt).not.toHaveBeenCalled()
 })
 
 it('restarts a worker that was mid-work when the host stopped with the recovery note, and records no end of its turn', async () => {
   const { ticket, sessionId } = await acceptedTicket()
   await runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'halfway' })
-  // Stopping cancels the worker's turn: it goes idle and reports the abort as an error, which a stopping host takes as no end.
-  const agent = agents.get(sessionId)! as { status: string; cancel: ReturnType<typeof vi.fn> }
-  const stopping = (runtime as unknown as { ctx: Context }).ctx
-  agent.cancel.mockImplementation(() => {
-    agent.status = 'idle'
-    stopping.emit('agent/status', { agent, status: 'idle' } as never)
-    stopping.emit('agent/error', { agent, turn: 1, step: 1, error: Object.assign(new Error('The operation was aborted'), { name: 'AbortError' }) } as never)
-  })
+  // Stopping closes the worker's session mid-turn, which a stopping host takes as no end of the turn.
+  expect(backend.holding(sessionId)).toBe(true)
   const next = await restart()
   await next.ready
   const recovered = next.store.tickets.get(ticket.id)!
@@ -1465,10 +1382,7 @@ it('keeps the report of a blocked, failed or ready worker whose turn ends, and r
     const { ticket, sessionId } = await acceptedTicket(feishu(String(20 + ['blocked', 'failed', 'ready'].indexOf(state)), `@bot 修 ${state}`, { root_id: undefined }))
     await runTool(sessionId, 'orchestrator_report', { state, summary: `${state} report` })
     const relayed = relays(runtime.masterId).length
-    const agent = agents.get(sessionId)! as { status: string }
-    agent.status = 'idle'
-    ;(runtime as unknown as { ctx: Context }).ctx.emit('agent/status', { agent, status: 'idle' } as never)
-    await runtime.idle()
+    await endTurn(sessionId)
     expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.report).toMatchObject({ state, summary: `${state} report` })
     expect(relays(runtime.masterId)).toHaveLength(relayed)
   }
@@ -1476,9 +1390,7 @@ it('keeps the report of a blocked, failed or ready worker whose turn ends, and r
 
 it('relays the status-request hint when a worker\'s turn ends with no text and no report', async () => {
   const { ticket, sessionId } = await acceptedTicket()
-  const agent = agents.get(sessionId)! as { status: string }
-  agent.status = 'idle'
-  ;(runtime as unknown as { ctx: Context }).ctx.emit('agent/status', { agent, status: 'idle' } as never)
+  await endTurn(sessionId)
   await vi.waitFor(() => expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.report).toMatchObject({ state: 'waiting' }))
   expect(relays(runtime.masterId).at(-1)).toMatchObject({ kind: 'worker_report', ticket: { ticket_id: ticket.id }, state: 'waiting',
     summary: expect.stringContaining('orchestrator_ticket_request_status') })
@@ -1486,103 +1398,72 @@ it('relays the status-request hint when a worker\'s turn ends with no text and n
 
 it('fails a ticket at once on a worker error that is not passing, and relays it', async () => {
   const { ticket, sessionId } = await acceptedTicket()
-  ;(runtime as unknown as { ctx: Context }).ctx.emit('agent/error', { agent: agents.get(sessionId), turn: 1, step: 1, error: new Error('Invalid tool schema') } as never)
+  await endTurn(sessionId, { result: { isError: true, subtype: 'success', errors: ['API Error: 400 Invalid tool schema'] } })
   await vi.waitFor(() => expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.report).toMatchObject({ state: 'failed', summary: expect.stringContaining('Invalid tool schema') }))
   expect(relays(runtime.masterId).at(-1)).toMatchObject({ kind: 'worker_report', ticket: { ticket_id: ticket.id }, state: 'failed' })
 })
 
-it('refuses the main Session a bash command that runs sleep and a long job wait, as reports arrive by themselves, and no worker', async () => {
-  const bash = (command: string) => ({ name: 'bash', arguments: { command, description: 'x' } })
-  const main = guards.get(runtime.masterId)!
+it('refuses the main Session a bash command that runs sleep or waits long, as reports arrive by themselves, and no worker', async () => {
+  // The guard is the Bash hook of each session's tool profile.
+  const guardOf = (sessionId: string) => {
+    const hook = bashHook(recorded.specs.get(sessionId)!.profile)
+    return async (command: string, args: { timeout?: number; run_in_background?: boolean } = {}) => {
+      const output = await hook({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command, description: 'x', ...args } } as never, undefined, { signal: new AbortController().signal })
+      const decision = (output as { hookSpecificOutput?: { permissionDecision?: string; permissionDecisionReason?: string } }).hookSpecificOutput
+      return decision?.permissionDecision === 'deny' ? decision.permissionDecisionReason : undefined
+    }
+  }
+  const main = guardOf(runtime.masterId)
   for (const command of ['sleep 60; echo done', 'cd x && sleep 5', 'gh pr checks 7 || sleep 30', 'echo a\nsleep 90', 'while true; do sleep 30; done',
     '(sleep 5)', '/bin/sleep 240', 'while sleep 30; do gh pr checks 7; done', 'if sleep 5; then gh pr view 7; fi', '{ sleep 60; }', '! sleep 5',
     'nohup sleep 60', 'exec sleep 60', 'time sleep 60', 'until sleep 1; do :; done', 'command sleep 5', 'env sleep 5'])
-    expect(main(bash(command)), command).toMatch(/^Reports, follow_up notices, new candidates and a background job's end/)
+    expect(await main(command), command).toMatch(/^Reports, follow_up notices, new candidates and a background job's end/)
   // A command that names sleep as data, not at a command position, runs.
   for (const command of ['gh api repos/acme/widgets/pulls', 'echo "sleep"', 'grep sleep file', 'sleeper --help', 'command -v sleep'])
-    expect(main(bash(command)), command).toBeUndefined()
-  // A command that asks to hold the step longer than 30 seconds, however it waits, under any preset.
-  const timed = (command: string, args: { timeoutMs?: number; run_in_background?: boolean } = {}) =>
-    ({ name: 'bash', arguments: { command, description: 'x', ...args } })
-  expect(main(timed('gh api repos/acme/widgets/pulls', { timeoutMs: 120_000 }))).toMatch(/^Reports/)
-  expect(main(timed("python3 -c 'import time;time.sleep(240)'", { timeoutMs: 600_000 }))).toMatch(/^Reports/)
-  expect(main(timed('gh api repos/acme/widgets/pulls', { timeoutMs: 20_000 }))).toBeUndefined()
-  // Under the router preset, the shell moves a command without a timeout to a background job after 5 seconds, and a job
-  // wait without one ends after 5 seconds too; a longer job wait waits for nothing that arrives that way.
-  expect(main(timed('gh pr checks 7 --watch'))).toBeUndefined()
-  expect(main({ name: 'job_output', arguments: { job_id: 'j', wait: true } })).toBeUndefined()
-  expect(main({ name: 'job_output', arguments: { job_id: 'j', wait: true, timeout_ms: 30_000 } })).toMatch(/^Reports/)
-  expect(main({ name: 'job_output', arguments: { job_id: 'j', wait: true, timeout_ms: 5_000 } })).toBeUndefined()
-  expect(main({ name: 'job_output', arguments: { job_id: 'j' } })).toBeUndefined()
-  // A main Session created before runs under standard, whose shell waits 60 seconds by default and whose job waits last 30:
-  // a command without a timeout runs in the background or names one, and a job wait names one.
-  ;(agents.get(runtime.masterId) as unknown as { session: { header: { agentPreset: string } } }).session.header = { agentPreset: 'standard' }
-  expect(main(timed('gh pr checks 7 --watch'))).toMatch(/^This shell waits up to 60 seconds by default: pass timeoutMs of at most 30000/)
-  expect(main(timed('gh pr checks 7 --watch', { run_in_background: true }))).toBeUndefined()
-  expect(main(timed('gh api repos/acme/widgets/pulls', { timeoutMs: 20_000 }))).toBeUndefined()
-  expect(main({ name: 'job_output', arguments: { job_id: 'j', wait: true } })).toMatch(/^Reports/)
-  expect(main({ name: 'job_output', arguments: { job_id: 'j', wait: true, timeout_ms: 5_000 } })).toBeUndefined()
+    expect(await main(command), command).toBeUndefined()
+  // A command that asks to hold the step longer than 30 seconds, however it waits.
+  expect(await main('gh api repos/acme/widgets/pulls', { timeout: 120_000 })).toMatch(/^Reports/)
+  expect(await main("python3 -c 'import time;time.sleep(240)'", { timeout: 600_000 })).toMatch(/^Reports/)
+  expect(await main('gh api repos/acme/widgets/pulls', { timeout: 20_000 })).toBeUndefined()
+  // A command without a timeout runs under the foreground cap.
+  expect(await main('gh pr checks 7 --watch')).toBeUndefined()
   // A worker waits for its own work as it needs.
   const { sessionId } = await acceptedTicket()
-  expect(guards.get(sessionId)!(bash('sleep 60'))).toBeUndefined()
+  expect(await guardOf(sessionId)('sleep 60')).toBeUndefined()
   // The main Session's role says so.
-  expect(masterPrompt).toContain('Worker reports, follow_up notices, new candidates and a background job\'s end, with its output, arrive by themselves as messages')
-})
-
-it('reads the main Session\'s preset from a registry with or without presetForSession, and takes standard\'s caps when it cannot', async () => {
-  const watch = { name: 'bash', arguments: { command: 'gh pr checks 7 --watch', description: 'x' } }
-  const route = { name: 'orchestrator_route', arguments: { decisions: [] } }
-  const guard = async (registry: Record<string, unknown>, projections?: Record<string, unknown>) => {
-    services.agentPresets = registry
-    if (projections) services.sessionProjections = projections; else delete services.sessionProjections
-    await (await restart()).ready
-    return guards.get(runtime.masterId)!
-  }
-  // A released DSH's registry has no presetForSession: the projection says standard, so standard's caps apply, and the
-  // other tools run.
-  let main = await guard({ select: vi.fn() }, { stateOf: vi.fn((_session: unknown, key: string) => key === 'agentPreset' ? 'standard' : undefined) })
-  expect(main(route)).toBeUndefined()
-  expect(main(watch)).toMatch(/^This shell waits up to 60 seconds by default/)
-  // Without the projection either, the preset it was created with counts: the router preset.
-  main = await guard({ select: vi.fn() })
-  expect([main(route), main(watch)]).toEqual([undefined, undefined])
-  // The registry says standard though the Session was created with the router preset: standard's caps apply.
-  main = await guard({ select: vi.fn(), presetForSession: () => 'standard' })
-  expect(main(watch)).toMatch(/^This shell waits up to 60 seconds by default/)
-  // A registry that fails is read as standard, the safer caps, and the guard does not throw.
-  main = await guard({ select: vi.fn(), presetForSession: () => { throw new Error('no projection') } })
-  expect(main(route)).toBeUndefined()
-  expect(main(watch)).toMatch(/^This shell waits up to 60 seconds by default/)
+  expect(masterPrompt).toContain('Worker reports, follow_up notices and new candidates arrive by themselves as messages: never wait for them with sleep or polling')
 })
 
 it('refuses an ended ticket\'s worker its tools, and restricts the main Session to the tools it may use', async () => {
   const { ticket, sessionId } = await acceptedTicket()
-  expect(guards.get(sessionId)!()).toBeUndefined()
+  expect(await guard(sessionId)).toBeUndefined()
   runtime.engine.stopTicket(ticket.id)
-  expect(guards.get(sessionId)!()).toBe('Ticket ended; new work needs a new authorized ticket')
-  expect(restricts.get(runtime.masterId)).toEqual([{ allow: ['skill', 'bash', 'read', 'read_image', 'job_output', 'job_list', 'job_kill'] }])
-  // A worker keeps only the profile's work tools: none that ask a person, change the profile, schedule or start work outside
-  // the worker slots, reach other Sessions or edit documents, whenever they were registered.
-  expect(restricts.get(sessionId)).toEqual([{ allow: ['read', 'read_image', 'grep', 'bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'skill'] }])
+  expect(await guard(sessionId)).toBe('Ticket ended; new work needs a new authorized ticket')
+  // The main Session reads and routes, and edits nothing.
+  expect(recorded.specs.get(runtime.masterId)!.profile).toMatchObject({ builtinTools: ['Bash', 'Read', 'Skill'], allowedTools: ['Bash', 'Read', 'Skill', 'mcp__sa__*'] })
+  // A worker keeps only the profile's work tools: none that ask a person or change its own settings, whatever Claude Code offers.
+  const worker = recorded.specs.get(sessionId)!.profile
+  expect(worker.builtinTools).toEqual(['Bash', 'Read', 'Write', 'Edit', 'Glob', 'Grep', 'WebSearch', 'Skill', 'TodoWrite', 'Agent'])
+  expect(worker.allowedTools).toEqual([...worker.builtinTools, 'mcp__sa__*'])
 })
 
 it('gives an explicit ticket\'s worker a prompt without the limits of an inferred Mandate', async () => {
   const { sessionId } = await acceptedTicket()
   await runtime.idle()
-  expect(sections.get(sessionId)!.text({})).not.toContain(mandateInstructions({ strength: 'inferred' }))
+  expect(promptOf(sessionId)).not.toContain(mandateInstructions({ strength: 'inferred' }))
 })
 
 it('runs a launch that fails for a passing reason again on the launch backoff three times, then fails its ticket; a failed prepare fails at once', async () => {
-  const original = controller.resolveAgent.getMockImplementation()! as (id: string) => Promise<unknown>
+  const open = vi.mocked(backend.open).getMockImplementation()!
   const later = async (now: number) => {
     vi.useFakeTimers({ toFake: ['Date'], now })
     try { await runtime.pump(); await runtime.idle() } finally { vi.useRealTimers() }
   }
   for (const [index, error] of [Object.assign(new Error('Service Unavailable'), { status: 503 }), Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' })].entries()) {
     let tries = 0
-    controller.resolveAgent.mockImplementation(async (id: string) => {
-      if (String(id).startsWith('worker-')) { tries++; throw error }
-      return original(id)
+    vi.mocked(backend.open).mockImplementation(async (spec, hostTools, signal) => {
+      if (spec.key.startsWith('worker-')) { tries++; throw error }
+      return open(spec, hostTools, signal)
     })
     const { ticket } = await acceptedTicket(feishu(String(30 + index), `@bot 修 ${index}`, { root_id: undefined }))
     await runtime.idle()
@@ -1594,7 +1475,7 @@ it('runs a launch that fails for a passing reason again on the launch backoff th
     }
     expect(tries).toBe(4)
     expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.report).toMatchObject({ state: 'failed' })
-    controller.resolveAgent.mockImplementation(original)
+    vi.mocked(backend.open).mockImplementation(open)
   }
   // A prepare command whose output names a passing failure is not run again on its own.
   const runs = () => subprocess.spawn.mock.calls.filter(([spec]) => (spec as { argv: string[] }).argv[0] === 'sh').length
@@ -1633,7 +1514,7 @@ it('launches a queued Assignment once when the host resumes, and gives a failed 
   expect(runtime.store.tickets.get(queued.ticket.id)!.assignments.at(-1)).toMatchObject({ state: 'pending' })
   runtime.executor.resume(); runtime.executor.resume()
   const launches = () => deliveries.mock.calls.filter(([call]) => call.sessionId === queued.sessionId).length
-  ;(agents.get(next.sessionId)! as { status: string }).status = 'idle'
+  await endTurn(next.sessionId)
   await runtime.pump(); await runtime.idle()
   await vi.waitFor(() => expect(runtime.store.tickets.get(queued.ticket.id)!.assignments.at(-1)).toMatchObject({ state: 'running' }))
   expect(launches()).toBe(1)
@@ -1654,17 +1535,14 @@ it('shows the settings history when one revision holds values its Source kind no
 })
 
 it('restarts a worker whose shell job the host stop ended with the recovery note, as a worker mid-work', async () => {
+  // Its turn starts a test run in the background, which outlives the turn.
+  backend.held = key => key.startsWith('worker-') ? { tasks: [{ id: 'tests', kind: 'local_bash', description: 'pnpm test', afterTurn: true }] } : {}
   const { ticket, sessionId } = await acceptedTicket()
   await runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'running the tests' })
-  // Its turn ended with a test run in the background, so it is busy, not waiting.
-  jobs.run(sessionId)
-  const agent = agents.get(sessionId)! as { status: string }
-  agent.status = 'idle'
-  ;(runtime as unknown as { ctx: Context }).ctx.emit('agent/status', { agent, status: 'idle' } as never)
-  await runtime.idle()
+  // Its turn ended with the test run in the background, so it is busy, not waiting.
+  await endTurn(sessionId)
   expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.report).toMatchObject({ state: 'progress' })
-  // The host stops, and its jobs end with it.
-  jobs = jobRegistry(); services.jobs = jobs.service
+  // The host stops, and its tasks end with it.
   const next = await restart()
   await next.ready
   const recovered = next.store.tickets.get(ticket.id)!
@@ -1672,87 +1550,18 @@ it('restarts a worker whose shell job the host stop ended with the recovery note
   expect(recovered.inputs).toEqual([expect.objectContaining({ kind: 'text', text: expect.stringContaining('host restarted') })])
 })
 
-it('creates an Executor Session under the bundle\'s worker preset, and the main Session under its router preset', async () => {
+it('creates an Executor Session under the worker profile, and the main Session under the router profile', async () => {
   const { sessionId } = await acceptedTicket()
-  const created = controller.create.mock.calls.map(([options]) => options as { sessionId: string; agentPreset: string })
-  expect(created.find(options => options.sessionId === sessionId)).toMatchObject({ agentPreset: 'dsh-superagent-worker' })
-  expect(created.find(options => options.sessionId === runtime.masterId)).toMatchObject({ agentPreset: 'dsh-superagent-router' })
-})
-
-it('selects its own preset again for a main Session or worker a person switched before its first turn, and not after it', async () => {
-  const { sessionId } = await acceptedTicket()
-  // DSH's preset registry, which takes a selection only before a Session's first turn.
-  const started = new Set<string>()
-  const presets = { select: vi.fn(async (agent: { id: string }, preset: string) => {
-    if (started.has(agent.id)) throw Object.assign(new Error('This session has already started'), { code: 'agent-preset/locked' })
-    return preset
-  }) }
-  services.agentPresets = presets
-  await (await restart()).ready
-  const emit = (sessionId: string, preset: string) => (runtime as unknown as { ctx: Context }).ctx.emit('agent-preset/selected', sessionId, preset)
-  // A person opened the blank main Session in DSH's Web UI, which selected the default preset for it.
-  emit(runtime.masterId, 'standard')
-  await vi.waitFor(() => expect(presets.select).toHaveBeenCalledWith(agents.get(runtime.masterId), 'dsh-superagent-router'))
-  // Its own preset, which that selection announces the same way, is left alone.
-  presets.select.mockClear()
-  emit(runtime.masterId, 'dsh-superagent-router'); await Promise.resolve()
-  expect(presets.select).not.toHaveBeenCalled()
-  emit(sessionId, 'standard')
-  await vi.waitFor(() => expect(presets.select).toHaveBeenCalledWith(agents.get(sessionId), 'dsh-superagent-worker'))
-  // Another Session is not one of dsh-superagent's.
-  presets.select.mockClear()
-  emit('someone-else', 'standard'); emit('worker-nothing', 'standard'); await Promise.resolve()
-  expect(presets.select).not.toHaveBeenCalled()
-  // After its first turn the registry refuses any selection, which changes nothing and is not an error.
-  started.add(runtime.masterId)
-  emit(runtime.masterId, 'standard')
-  await vi.waitFor(() => expect(presets.select).toHaveBeenCalledTimes(1))
-  await expect(presets.select.mock.results[0]!.value).rejects.toMatchObject({ code: 'agent-preset/locked' })
-})
-
-it('gives a subagent of a worker only the worker\'s work tools, and none once the ticket ended', async () => {
-  const { ticket, sessionId } = await acceptedTicket()
-  // DSH creates the subagent under the standard preset, with the worker's Session as its parent.
-  await (controller.create as (options: { sessionId: string }) => Promise<void>)({ sessionId: 'child-1' })
-  const child = agents.get('child-1')! as unknown as { session: { header: { parentSession?: string } } }
-  child.session.header = { parentSession: sessionId }
-  await (runtime as unknown as { ctx: Context }).ctx.parallel('agent/created', { agent: child } as never)
-  expect(restricts.get('child-1')).toEqual([{ allow: ['read', 'read_image', 'grep', 'bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'skill'] }])
-  expect(guards.get('child-1')!()).toBeUndefined()
-  runtime.engine.stopTicket(ticket.id)
-  expect(guards.get('child-1')!()).toBe('Ticket ended; new work needs a new authorized ticket')
-  // Another Session's subagent is left as it is.
-  await (controller.create as (options: { sessionId: string }) => Promise<void>)({ sessionId: 'child-2' })
-  const other = agents.get('child-2')! as unknown as { session: { header: { parentSession?: string } } }
-  other.session.header = { parentSession: 'someone-else' }
-  await (runtime as unknown as { ctx: Context }).ctx.parallel('agent/created', { agent: other } as never)
-  expect(restricts.get('child-2')).toBeUndefined()
-})
-
-it('gives a subagent of a worker\'s subagent the same work tools and guard', async () => {
-  const { ticket, sessionId } = await acceptedTicket()
-  const create = controller.create as (options: { sessionId: string }) => Promise<void>
-  const created = (runtime as unknown as { ctx: Context }).ctx
-  for (const [id, parent] of [['child-1', sessionId], ['grandchild-1', 'child-1']] as const) {
-    await create({ sessionId: id })
-    const agent = agents.get(id)! as unknown as { session: { header: { parentSession?: string } } }
-    agent.session.header = { parentSession: parent }
-    await created.parallel('agent/created', { agent } as never)
-  }
-  expect(restricts.get('grandchild-1')).toEqual([{ allow: ['read', 'read_image', 'grep', 'bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'skill'] }])
-  runtime.engine.stopTicket(ticket.id)
-  expect(guards.get('grandchild-1')!()).toBe('Ticket ended; new work needs a new authorized ticket')
+  expect(recorded.specs.get(sessionId)).toMatchObject({ role: 'worker', profile: { noWaitGuard: false, backgroundTasks: true }, systemPrompt: { mode: 'append' } })
+  expect(recorded.specs.get(runtime.masterId)).toMatchObject({ role: 'orchestrator', profile: { noWaitGuard: true, backgroundTasks: false }, systemPrompt: { mode: 'replace' } })
 })
 
 it('gives the Assignment a restart starts the messages the replaced one had delivered but no step took, once', async () => {
   const { ticket, sessionId } = await acceptedTicket()
-  // A follow-up reaches the worker mid-turn, and the process stops before a step took it: DSH disposes the worker's agent
-  // with its inbox.
+  // A follow-up reaches the worker mid-turn, and the process stops before the session took it into its history.
   await receive(feishu('2', '另外改一下按钮', { root_id: 'om_1' }))
   const sent = () => deliveries.mock.calls.filter(([call]) => call.sessionId === sessionId && call.text.includes('另外改一下按钮')).length
   expect(sent()).toBe(1)
-  const inbox = (agents.get(sessionId)! as unknown as { inbox: { nextTurn: unknown[]; nextStep: unknown[] } }).inbox
-  inbox.nextTurn.length = 0; inbox.nextStep.length = 0
   const next = await restart()
   await next.ready; await next.idle()
   expect(next.store.tickets.get(ticket.id)!.assignments.map(item => item.state)).toEqual(['ended', 'running'])
@@ -1764,7 +1573,7 @@ it('ends the main Session\'s prompt with its Policy section, each rule on one li
   const rules = settings.policy.rules.map(rule => rule.id === 'copy'
     ? { ...rule, name: 'Copy\nfixes', instruction: 'Fix typos.\n- Keep the tone.\n\n## Not a heading' } : rule)
   await runtime.settings.save('policy', { ...settings.policy, rules }, runtime.store.blockRevision('policy'), 'panel')
-  const prompt = (sections.get(runtime.masterId)!.text as (context: object) => string)({})
+  const prompt = nextPrompt()
   const policy = prompt.slice(prompt.indexOf('## Policy'))
   // Nothing follows the section, whose lines after its head are exactly the enabled rules.
   expect(policy.trimEnd().split('\n').slice(2)).toEqual(runtime.store.settings().policy.rules.filter(rule => rule.enabled)
@@ -1774,8 +1583,12 @@ it('ends the main Session\'s prompt with its Policy section, each rule on one li
 })
 
 it('keeps the Policy the main Session judges by in its prompt, after admission and the rest, as the latest save left it', async () => {
-  const prompt = () => (sections.get(runtime.masterId)!.text as (context: object) => string)({})
-  const policy = () => { const text = prompt(), at = text.indexOf('## Policy'); return text.slice(at, text.indexOf('\n\n', at)) }
+  // A main Session starts with the prompt as the settings are then.
+  await (await restart()).ready
+  expect(promptOf(runtime.masterId)).toContain(nextPrompt())
+  const prompt = nextPrompt
+  // The section runs to the next blank line, or to the end of the prompt, which it ends.
+  const policy = () => { const text = prompt(), at = text.indexOf('## Policy'), end = text.indexOf('\n\n', at); return text.slice(at, end < 0 ? undefined : end) }
   const settings = runtime.store.settings()
   const line = (rule: { id: string; name: string; instruction: string }) => `- ${rule.name} (${rule.id}): ${rule.instruction}`
   expect(prompt().indexOf('## Policy')).toBeGreaterThan(prompt().indexOf('Assess proactive candidates yourself'))
@@ -1783,7 +1596,7 @@ it('keeps the Policy the main Session judges by in its prompt, after admission a
   expect(policy()).toContain(`Policy version ${policyVersion(settings)}; accept mode ${settings.eval.mode}.`)
   // The rules govern proactive candidates only; read beside an explicit request, they must not be taken to refuse it.
   expect(policy()).toContain('The accept mode and the rules decide proactive candidates only: an explicit request is routed as dispatch says, in any mode and whatever the rules.')
-  // A save changes it from the next request: one rule disabled, the other's instruction changed.
+  // A save changes it from the next start: one rule disabled, the other's instruction changed.
   const rules = settings.policy.rules.map(rule => rule.id === 'copy' ? { ...rule, instruction: `${rule.instruction} Keep it short.` } : { ...rule, enabled: false })
   await runtime.settings.save('policy', { ...settings.policy, rules }, runtime.store.blockRevision('policy'), 'panel')
   const saved = runtime.store.settings()
@@ -1793,4 +1606,56 @@ it('keeps the Policy the main Session judges by in its prompt, after admission a
   await runtime.settings.save('policy', { ...saved.policy, rules: rules.map(rule => ({ ...rule, enabled: false })) }, runtime.store.blockRevision('policy'), 'panel')
   expect(policy()).toContain('No rule is enabled: a proactive candidate can only be ignored.')
   expect(policy()).toContain('The accept mode and the rules decide proactive candidates only')
+})
+
+it('gives each session only the allowlisted environment, its CLIs first on PATH, and never the host\'s API key or tokens', async () => {
+  const { sessionId } = await acceptedTicket()
+  for (const id of [runtime.masterId, sessionId]) {
+    const env = recorded.specs.get(id)!.env
+    // USER is what the subscription login is read under; without it claude reports it is not logged in.
+    expect(env).toMatchObject({ HOME: TEST_ENVIRONMENT.HOME, USER: TEST_ENVIRONMENT.USER, LANG: TEST_ENVIRONMENT.LANG, TMPDIR: TEST_ENVIRONMENT.TMPDIR })
+    expect(env.PATH!.endsWith(`:${TEST_ENVIRONMENT.PATH}`)).toBe(true)
+    expect(env.PATH!.split(':')[0]).not.toBe('/usr/bin')
+    expect(Object.keys(env)).not.toContain('ANTHROPIC_API_KEY')
+    expect(Object.keys(env)).not.toContain('GH_TOKEN')
+    expect(Object.keys(env)).not.toContain('SHELL')
+  }
+})
+
+it('waits for setup while Claude Code does not run or is older than it needs, and reports it as a deployment problem', async () => {
+  const start = async (version: string | Error) => {
+    answers['claude --version'] = version
+    await runtime.stop()
+    runtime = createRuntime({ backend, subprocess: subprocess as unknown as Subprocess, machine: testMachine({ stateDir: directory }), restart: restarts, claude: ['claude'] })
+    await runtime.ready
+    return runtime.setupProblem
+  }
+  expect(await start(new Error('spawn claude ENOENT'))).toMatchObject({ place: 'deployment', code: 'claudeMissing', values: { command: 'claude' } })
+  expect(runtime.configured()).toBe(false)
+  expect(await start('2.1.301 (Claude Code)\n')).toMatchObject({ place: 'deployment', code: 'claudeTooOld', values: { version: '2.1.301', minimum: CLAUDE_MINIMUM } })
+  expect(await start(`${CLAUDE_MINIMUM} (Claude Code)\n`)).toBeUndefined()
+  expect(runtime.configured()).toBe(true)
+  expect(await start('2.2.0 (Claude Code)\n')).toBeUndefined()
+})
+
+it('reports a CLI session that is not on the subscription login as a setup problem, once, and not an SDK session', async () => {
+  const signedOut = { class: 'permanent' as const, code: 'authentication_failed', message: 'Not logged in · Please run /login' }
+  for (const kind of ['sdk', 'cli'] as const) {
+    await runtime.stop()
+    backend = new HeldBackend(); recorded = recordBackend(backend); tools = recorded.tools; deliveries = recorded.deliveries
+    Object.defineProperty(backend, 'kind', { value: kind })
+    const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
+    runtime = createRuntime({ backend, subprocess: subprocess as unknown as Subprocess, machine: testMachine({ stateDir: directory }), restart: restarts, logger })
+    await runtime.ready
+    runtime.sources.register(feishuKind); runtime.sources.register(githubKind)
+    await receive(feishu(kind === 'cli' ? '1' : '2', '@bot 修一下回归'))
+    await endTurn(runtime.masterId, { result: { isError: true, subtype: 'success', error: signedOut } })
+    if (kind === 'sdk') { expect(runtime.setupProblem).toBeUndefined(); continue }
+    expect(runtime.setupProblem).toMatchObject({ place: 'deployment', code: 'claudeSignedOut' })
+    expect(logger.warn).toHaveBeenCalledTimes(1)
+    // A second such turn records nothing new.
+    await receive(feishu('3', '@bot 再看一下'))
+    await endTurn(runtime.masterId, { result: { isError: true, subtype: 'success', error: signedOut } })
+    expect(logger.warn).toHaveBeenCalledTimes(1)
+  }
 })

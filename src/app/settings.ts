@@ -1,13 +1,13 @@
 /** Block-scoped settings validation, optimistic concurrency saves, processing pause control, and source policy synchronization. */
-import type { Context } from '@deepseek-ai/cordis'
 import { z } from 'zod'
 import { UserError, type EngineForSettings } from '../core/index.ts'
 import { EvalConfigSchema, ExecutorConfigSchema, PolicyConfigSchema, SettingsSchema, policyEffects, policyVersion } from '../policy.ts'
-import type { Settings as SettingsValue, SettingsBlock, SettingsOrigin, SettingsSave } from '../policy.ts'
+import type { RoleModel, Settings as SettingsValue, SettingsBlock, SettingsOrigin, SettingsSave } from '../policy.ts'
 import type { SourceHost } from '../sources/host.ts'
 import type { HealthBoard, HealthEntry } from '../infra/health.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
-import { resolveRoleModel } from './role-models.ts'
+import type { Effort } from '../backend/types.ts'
+import { EFFORTS, resolveRoleModel } from './role-models.ts'
 import { changedPaths, settingsNotice } from './notices.ts'
 import type { Sessions } from './sessions.ts'
 import { setupChanged, type Setup } from './setup.ts'
@@ -23,6 +23,36 @@ const now = (): string => new Date().toISOString()
 /** Executor settings that control shell execution paths, prepare commands, and command shims. */
 const environment = ({ executor }: SettingsValue) => JSON.stringify([executor.directory, executor.prepare, executor.blockedCommands])
 
+/** Effort names that earlier versions saved (DSH's catalog) and `--effort` does not take, with the nearest one it does. */
+const LEGACY_EFFORTS: Readonly<Record<string, Effort>> = { none: 'low', off: 'low', minimal: 'low', min: 'low', lowest: 'low',
+  med: 'medium', normal: 'medium', default: 'medium', 'x-high': 'xhigh', 'extra-high': 'xhigh', 'very-high': 'xhigh', highest: 'max',
+  maximum: 'max', ultra: 'max' }
+/**
+ * The effort `--effort` takes for a saved one: itself when valid, the nearest valid one for a legacy name such as `minimal`, and
+ * undefined (the model's default) for any other, so settings saved before the port keep loading instead of failing a session start.
+ */
+export function migrateEffort(effort: string | undefined): Effort | undefined {
+  if (effort === undefined) return undefined
+  const name = effort.trim().toLowerCase()
+  return (EFFORTS as readonly string[]).includes(name) ? name as Effort : LEGACY_EFFORTS[name.replace(/[\s_]+/g, '-')]
+}
+/** A saved role model with its effort migrated (see `migrateEffort`); the same object when nothing changes. */
+export function migrateRoleModel(model: RoleModel | null): RoleModel | null {
+  if (!model || model.reasoningEffort === undefined) return model
+  const effort = migrateEffort(model.reasoningEffort)
+  if (effort === model.reasoningEffort) return model
+  const { reasoningEffort: _legacy, ...rest } = model
+  return effort ? { ...rest, reasoningEffort: effort } : rest
+}
+/** Settings with both role models migrated; the same object when neither changes. */
+export function migrateSettings(settings: SettingsValue): SettingsValue {
+  const evalModel = migrateRoleModel(settings.eval.model), executorModel = migrateRoleModel(settings.executor.model)
+  return evalModel === settings.eval.model && executorModel === settings.executor.model ? settings
+    : { ...settings, eval: { ...settings.eval, model: evalModel }, executor: { ...settings.executor, model: executorModel } }
+}
+/** A model name `--model` takes as one argument; a leading `-` would read as another flag. */
+const MODEL_NAME = /^[A-Za-z0-9][A-Za-z0-9._:@[\]-]*$/
+
 /** Schema parser, settings merger, and non-panel origin guard for one settings block kind. */
 interface Block {
   parse(value: unknown, sources: SourceRegistry, id: string): unknown
@@ -37,9 +67,9 @@ const BLOCKS: Record<'policy' | 'eval' | 'executor' | 'source', Block> = {
     },
     merge: (settings, value) => ({ ...settings, policy: value as SettingsValue['policy'] }),
   },
-  eval: { parse: value => EvalConfigSchema.parse(value), merge: (settings, value) => ({ ...settings, eval: value as SettingsValue['eval'] }) },
+  eval: { parse: value => { const block = EvalConfigSchema.parse(value); return { ...block, model: migrateRoleModel(block.model) } }, merge: (settings, value) => ({ ...settings, eval: value as SettingsValue['eval'] }) },
   executor: {
-    parse: value => ExecutorConfigSchema.parse(value),
+    parse: value => { const block = ExecutorConfigSchema.parse(value); return { ...block, model: migrateRoleModel(block.model) } },
     merge: (settings, value) => ({ ...settings, executor: value as SettingsValue['executor'] }),
     // Only the management panel may modify shell execution paths or commands.
     guard: (current, candidate, origin) => { if (origin !== 'panel' && environment(current) !== environment(candidate)) throw new UserError('panelOnlyEnvironment') },
@@ -60,8 +90,6 @@ export interface SettingsHost {
   readonly engine: EngineForSettings
   /** Health board where each source's policy sync reports under `sync:<id>`. */
   readonly health: Pick<HealthBoard, 'claim'>
-  /** DSH Cordis context used to validate and resolve role models. */
-  readonly context: Context
   readonly lifetime: AbortSignal
   /** Session manager through which the main Session is notified of saved settings. */
   readonly sessions: Pick<Sessions, 'notify' | 'delivery'>
@@ -139,7 +167,7 @@ export class Settings {
   /**
    * Validates and saves one settings block against its `revision`; a no-op save records no new revision, a changed policy
    * version notifies affected open tickets, and changing a setup-read field (`SETUP_FIELDS`, such as an account CLI) or any
-   * change saved while waiting for setup (`!this.host.setup.configured()`) restarts `dsh-superagent` so setup runs again.
+   * change saved while waiting for setup (`!this.host.setup.configured()`) restarts claude-superagent so setup runs again.
    * @param origin - Caller origin; restricts execution-environment and account-CLI changes to `'panel'` (a guardrail against prompt-injected tool calls, not an OS security boundary, since agents run shell commands; `origin` has no default so no caller receives panel privileges implicitly).
    * @returns Save outcome with the block's current `revision`, whether `policy_changed`, whether `restarting`, and `context_delivery` status (`'injected'` or `'pending'`).
    * @throws SettingsConflict when `block`'s revision changed before or during validation checks.
@@ -160,8 +188,11 @@ export class Settings {
     const model = block === 'eval' ? candidate.eval.model : block === 'executor' ? candidate.executor.model : null
     const previous = block === 'eval' ? current.eval.model : block === 'executor' ? current.executor.model : null
     if (model && JSON.stringify(model) !== JSON.stringify(previous)) {
-      try { await resolveRoleModel(this.host.context, model) }
-      catch (error) { throw new UserError('modelUnavailable', { block, error: error instanceof Error ? error.message : String(error) }) }
+      // Any alias or full id is a model `claude` may know; whether it does shows when a session starts on it.
+      try {
+        const selection = resolveRoleModel(model, model.model)
+        if (!MODEL_NAME.test(selection.model)) throw new Error(`${JSON.stringify(selection.model)} is not a model name`)
+      } catch (error) { throw new UserError('modelUnavailable', { block, error: error instanceof Error ? error.message : String(error) }) }
     }
     rules.guard?.(current, candidate, origin)
     if (setupChanged(current, candidate)) await this.host.setup.checkAccounts(block, candidate)

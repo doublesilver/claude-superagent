@@ -1,37 +1,52 @@
 # 006 Deployment
 
-Use this guide to install, configure and operate dsh-superagent. It covers accounts, startup checks, upgrades and troubleshooting, building on [001 Domain model](001-domain.md) through [005 Panel](005-panel.md).
+Use this guide to install, configure and operate claude-superagent on macOS. It covers accounts, isolation, startup checks, upgrades and troubleshooting, building on [001 Domain model](001-domain.md) through [005 Panel](005-panel.md).
 
 ## What runs
 
-- **A dedicated DeepSeek Harness profile**, called `superagent` in this guide. Create it from the Web profile template. It loads the bundle and serves its panel on `127.0.0.1`. Keep it separate from the profile you work in: the plugin changes process-wide `PATH` and git settings, and its process needs independent restarts and upgrades.
+- **One Node process** (`node lib/main.js --config <file>`) under launchd, as the label `kr.ingstory.claude-superagent`. It serves the panel and API on `127.0.0.1:<port>` (default 4317). Its main Session and Executor workers are children of this process, run through the Claude Code CLI or the Claude Agent SDK.
+- **A dedicated macOS user**, `superagent`, that owns the process, its Claude login, its GitHub credentials and its state. Nothing of the operator's own account is shared with it.
 - **An agent GitHub account.** The agent comments, pushes branches and opens pull requests as this account, through a GitHub CLI signed in only as that account.
 - **Optional:** a Feishu bot for chat requests.
 
-Plugin configuration holds the state directory and machine limits. Use the panel for everything else: Sources for the repository and accounts, Policy for allowed lists, and Execution for worker directories and commands.
-
-### Permissions and isolation
-
-The bundle defines `dsh-superagent-worker` for Executors and `dsh-superagent-router` for the main Session. They appear in the DeepSeek Harness preset list but are intended only for dsh-superagent. Do not select them for personal Sessions or disable their configuration rows. The application needs them to create and resume its Sessions.
-
-Opening a blank managed Session in the Web UI can select the profile's default preset. dsh-superagent restores its role-specific preset before the first turn.
-
-Both presets run with `danger-full-access` as the operator's OS user and read messages from subscribed Threads. Account wrappers choose the agent's credentials by default; they do not isolate the process. A worker can execute programs by path and read the operator's home directory. For isolation, use a dedicated OS account containing only the agent's credentials.
+The configuration file holds only machine settings and no secret. Use the panel for everything else: Sources for the repository and accounts, Policy for allowed lists, and Execution for worker directories and commands.
 
 ## Prerequisites
 
-- Node.js 22.19+ or 24+, pnpm, git 2.32+, Python 3.8+ and tmux
-- GitHub CLI (`gh`) 2.48 or later. Source CLI fields must point to `gh` or `lark-cli` wrappers; the host relies on their subcommands and output formats.
-- A repository on github.com; GitHub Enterprise Server is not supported. To create a checkout per Ticket, keep a local clone from which the prepare command can add worktrees. Install `git-lfs` if that repository uses Git LFS.
-- A model provider configured for DeepSeek Harness. dsh-superagent uses the profile's default model unless the Eval or Execution settings name another.
-- For Feishu: `lark-cli` (tested with 1.0.90) and a Feishu or Lark app with a bot
+- macOS with administrator access to create a user.
+- Node.js 22.19+ or 24+, pnpm, git 2.32+, Python 3.8+ (for `scripts/superagent`).
+- Claude Code (`claude`) 2.1.302 or later. Isolation by sandbox needs 2.1.341 or later. Check with `claude --version`.
+- GitHub CLI (`gh`) 2.48 or later, and a repository on github.com; GitHub Enterprise Server is not supported. To create a checkout per Ticket, keep a local clone from which the prepare command can add worktrees. Install `git-lfs` if the repository uses it.
+- For Feishu: `lark-cli` (tested with 1.0.90) and a Feishu or Lark app with a bot.
+
+## The dedicated user
+
+Workers run unattended with this user's permissions, and a prompt injected through an Issue or pull request body can ask them for anything that user can read. A separate macOS user is the one boundary that holds, so the sandbox and deny rules below are a second layer, not a replacement.
+
+1. Create a standard (non-admin) user `superagent` in System Settings > Users & Groups, or with `sysadminctl -addUser superagent -fullName superagent -password - `. Log it in once in the GUI (fast user switching), because launchd runs the service in that user's GUI domain (`gui/<uid>`) and the keychain needs that session. Whether a background-only session can reach the keychain is not verified; keep the GUI session logged in.
+2. Do everything below as that user: log in to Claude Code, sign the bot in to `gh`, clone and build this repository, install the LaunchAgent. Never copy files from the operator's home into it, and never add it to the `admin` group.
+3. Give it no other secrets: no cloud credentials, no SSH keys, no access to the operator's home (macOS home directories are `drwxr-x---` by default; keep it).
 
 ## Accounts
 
+### Claude Code login (backend `cli`, the default)
+
+As `superagent`, run `claude` once and sign in with the subscription that should pay for the agent's work, then `claude auth status`. The CLI backend uses that login. The host removes `ANTHROPIC_API_KEY` and similar variables from worker environments.
+
+### Backend `sdk` (API key, pay-as-you-go)
+
+Use it when a subscription does not fit. It is billed per token on the Anthropic API. Store the key in the macOS Keychain of the `superagent` user, never in the plist, the configuration file or the environment:
+
+```sh
+security add-generic-password -a "$USER" -s claude-superagent-anthropic -w   # prompts for the key
+```
+
+Claude Code's `apiKeyHelper` setting reads it with `security find-generic-password -s claude-superagent-anthropic -w`. Then set `"backend": "sdk"` in the configuration file and restart. Do not log in to Claude Code with a claude.ai account for this backend: that login is for Claude Code itself, not for third-party products.
+
 ### Agent GitHub account
 
-1. Create a GitHub user account for the agent and give it write access to the repository. A GitHub App cannot be the agent, because dsh-superagent reads the account's notifications.
-2. Give it a GitHub CLI that uses only its own credentials:
+1. Create a GitHub user account for the agent and give it **write** access to the repository only (not admin, no other repositories). A GitHub App cannot be the agent, because claude-superagent reads the account's notifications.
+2. Give it a GitHub CLI that uses only its own credentials, with a separate `GH_CONFIG_DIR`:
 
    ```sh
    mkdir -p ~/.local/bin
@@ -44,7 +59,8 @@ Both presets run with `danger-full-access` as the operator's OS user and read me
    gh-agent api user --jq .login
    ```
 
-   Sign in as the agent account; the last command prints its login. dsh-superagent reads the login the same way.
+   Sign in as the agent account; the last command prints its login. The token stays in the keychain of the `superagent` user.
+3. Safe GitHub defaults: protect the default branch (required reviews, no direct pushes by the bot), keep auto-merge off, and leave the merge command empty in the Delivery requirements prompt section. People merge until the agent's pull requests have been right for a while.
 
 ### Feishu bot (optional)
 
@@ -52,93 +68,80 @@ Both presets run with `danger-full-access` as the operator's OS user and read me
 2. Give the bot its own `lark-cli` configuration, restricted to the bot identity, and a wrapper:
 
    ```sh
-   LARKSUITE_CLI_CONFIG_DIR="$HOME/.lark-cli-dsh-superagent" lark-cli config init --app-id <cli_…> --app-secret-stdin
-   LARKSUITE_CLI_CONFIG_DIR="$HOME/.lark-cli-dsh-superagent" lark-cli config strict-mode bot --global
+   LARKSUITE_CLI_CONFIG_DIR="$HOME/.lark-cli-superagent" lark-cli config init --app-id <cli_…> --app-secret-stdin
+   LARKSUITE_CLI_CONFIG_DIR="$HOME/.lark-cli-superagent" lark-cli config strict-mode bot --global
    cat > ~/.local/bin/lark-bot <<'EOF'
    #!/bin/sh
-   export LARKSUITE_CLI_CONFIG_DIR="$HOME/.lark-cli-dsh-superagent"
+   export LARKSUITE_CLI_CONFIG_DIR="$HOME/.lark-cli-superagent"
    exec lark-cli "$@"
    EOF
    chmod +x ~/.local/bin/lark-bot
    ```
 
-   The first command reads the app secret from standard input. Use a separate configuration directory: `lark-cli` allows one profile per app id, and your personal configuration may already contain a user login for that app.
+   The first command reads the app secret from standard input. The host refuses a CLI that can act as a user. To remove only the bot configuration, delete its directory; do not run `lark-cli config remove`, which would affect the shared secret.
 
-   The host refuses a CLI that can act as a user. It reads the app id, Feishu/Lark brand and bot `open_id` from the bot configuration.
+## Isolation defaults
 
-   Both configurations share the keychain entry for the app secret. To remove only the bot configuration, delete its directory; do not run `lark-cli config remove`, which would affect the shared secret.
+The host starts every Claude process with these, in addition to the dedicated user:
+
+- **Sandbox on for Bash** with `failIfUnavailable` and unsandboxed commands not allowed, plus `Read(...)` deny rules for secret paths (`~/.aws`, `~/.ssh`, `~/.config`, `<stateDir>/run`). Both are needed: each alone leaks (a deny rule does not stop a script that opens the file; the sandbox does not stop the Read tool).
+- **`--strict-mcp-config` and `--setting-sources ""`**: the process loads no user, project or local settings, hooks, MCP servers or global `CLAUDE.md`. A branch checked out from an outside pull request cannot run its own hooks. Built-in plugins and skills remain; that is normal.
+- **The SDK backend** passes `settingSources: []` and runs its MCP server in process.
+
+Verify the isolation yourself after setup: from a Ticket, ask the agent to read a canary file outside the repository and confirm the answer is a refusal.
 
 ## Install
 
-Run this block once, on a machine that has no `superagent` profile yet:
+As `superagent`, once:
 
 ```sh
-npm install -g @deepseek-ai/dsh@0.2.1-rc.3
-git clone <this repository> dsh-superagent && cd dsh-superagent
+git clone <this repository> ~/claude-superagent && cd ~/claude-superagent
 pnpm install && pnpm build
-dsh superagent --from-default-profile web --dump-config > /dev/null
-dsh plugin --profile superagent add "link:$PWD"
+mkdir -p ~/.config/claude-superagent ~/Library/Logs/claude-superagent ~/Library/LaunchAgents
+cp examples/config.example.json ~/.config/claude-superagent/config.json && chmod 600 ~/.config/claude-superagent/config.json
+cp examples/launchd/kr.ingstory.claude-superagent.plist ~/Library/LaunchAgents/
 ```
 
-The pinned version above is public; other versions must satisfy `engines.dsh` in `package.json`.
-
-The fourth command creates `~/.dsh/profiles/superagent` from the DeepSeek Harness Web template. The fifth installs this bundle. Set `DSH_HOME` to relocate the default `~/.dsh` directory.
-
-Run the profile-creation command only for a new installation. If the profile already exists, that command replaces it and deletes its `cordis.patch.yml`, including machine configuration. Do not use it for upgrades.
+Edit the plist: replace `/Users/superagent` and `claude-superagent` paths if yours differ, and make `PATH` list the directories of `node`, `claude`, `gh` and `git` (`command -v node claude gh git`). launchd does not expand `~`. Put no secret in `EnvironmentVariables`.
 
 ## Machine configuration
 
-Copy [examples/profile.cordis.patch.yml](../examples/profile.cordis.patch.yml) to `~/.dsh/profiles/superagent/cordis.patch.yml`, replacing that file, and replace every `<placeholder>`. For Feishu, also enable the `dsh-superagent-feishu` entry there. The `webserver` entry sets the panel's port.
+`~/.config/claude-superagent/config.json`, see [examples/config.example.json](../examples/config.example.json). All keys are optional.
 
-| Key | Required | Meaning |
-| --- | --- | --- |
-| `stateDir` | yes | Absolute path: the database, the lock, the command shims in `worker-bin`, the agent's git configuration and, by default, the Ticket directories in `work`. Back it up before upgrades |
-| `promptMaxChars`, `admissionContextMaxPages`, `admissionContextTimeoutMs` | no | The largest saved prompt configuration, and how many Thread pages one assessment reads within what time |
+| Key | Meaning |
+| --- | --- |
+| `stateDir` | Absolute path: the database, the lock, the command shims in `worker-bin`, the agent's git configuration and, by default, the Ticket directories in `work`. Default `~/Library/Application Support/claude-superagent`. Back it up before upgrades |
+| `port` | Panel and API port on `127.0.0.1`. Default 4317 |
+| `backend` | `cli` (default) or `sdk` |
+| `claudePath` | The `claude` executable, for `cli`. Default `claude` |
+| `models` | `orchestrator` (default `opus`) and `worker` (default `sonnet`) |
+| `limits` | `promptMaxChars`, `admissionContextMaxPages`, `admissionContextTimeoutMs`: the largest saved prompt configuration, and how many Thread pages one assessment reads within what time |
+| `sources.feishu.enabled` | Turns the Feishu Source on |
 
-After the first start, edit machine limits in **Settings → Deployment** or the DeepSeek Harness Plugin Manager. Changes apply without restart. `stateDir` cannot be changed there. Invalid values or unknown configuration keys prevent startup; the log identifies the key.
+The file is re-read when it changes; `stateDir` applies after a restart. Invalid values or unknown keys prevent startup (a changed file that does not validate keeps the last good values); the log names the key. The file never holds secrets.
 
 ## Start and stop
 
 ```sh
-scripts/dsh-superagent start
-scripts/dsh-superagent status
+scripts/superagent start
+scripts/superagent status
+scripts/superagent logs -f
 ```
 
-`start` runs `dsh --profile superagent` in tmux session `dsh-superagent`, or `dsh-<profile>` for another profile. It waits up to one minute for the runtime to become ready or report a setup requirement. On a first run it prints the missing setup information. It refuses duplicate instances, including ones started outside this script.
+`start` bootstraps the LaunchAgent (`launchctl bootstrap gui/<uid>`; `kickstart` if already loaded) and waits up to one minute for the runtime to become ready or report a setup requirement. `restart` runs `launchctl kickstart -k`. `stop` runs `launchctl bootout`, which also stops KeepAlive restarts until the next `start`. `logs` tails `~/Library/Logs/claude-superagent/*.log`.
 
-`stop` and `restart` request graceful shutdown and wait up to five minutes for Executors. They never force-kill the process or touch other tmux sessions.
-
-`status` prints process ids, health and setup problems. For a different profile or port, use `--profile` and `--url`, or set `DSH_SUPERAGENT_PROFILE` and `DSH_SUPERAGENT_URL`.
+`status` prints the job's process id, health and setup problems. For another port or configuration file, use `--url` and `--config`, or set `SUPERAGENT_URL` and `SUPERAGENT_CONFIG`. It reads `GET /orchestrator/api/health` on `127.0.0.1:<port>`.
 
 `status`, `start` and `restart` exit with one of four codes:
 
 | Code | Meaning |
 | --- | --- |
 | 0 | The service runs normally |
-| 1 | It does not run, runs twice, does not answer, or its runtime reports an error; a restart may fix it |
+| 1 | It does not run, does not answer, or its runtime reports an error; a restart may fix it |
 | 2 | It runs, but a part other than the runtime, such as a Source or a Policy sync (`sync:<source id>`), reports an error; a restart does not fix it |
 | 3 | It runs and waits for setup; a restart does not fix it |
 
-A Source that is still starting counts as normal operation. So does a Feishu bot that setup could not check.
-
-`status` returns failed parts and their details under `errors`, and setup requirements under `setup`. `start` and `restart` print those problems as lines; they exit 1 if the service never comes up. Only an intentional `stop` pauses automatic recovery.
-
-Each profile stores logs and control files under `.artifacts/`:
-
-- Startup logs: `dsh-superagent-<profile>-<date>-<time>-<pid>.log`, where the pid belongs to the script. The newest 20 are kept.
-- Control files: `control/profiles/<profile>/`, containing the stop marker, lock and process id.
-
-Open the URL printed in the log, then choose **Superagent** in the sidebar.
-
-### Hourly check
-
-Create the hourly check in the DeepSeek Harness profile you normally use, not in `superagent`. It must keep running when the agent service is down. Ask an agent in that profile to create an hourly schedule using this prompt, with the checkout path filled in:
-
-```text
-Check dsh-superagent: run `scripts/dsh-superagent --profile superagent status` in <checkout>. Exit 0: do nothing and say nothing. Exit 2: do not restart; tell me each part under `errors` with its detail, unless you already told me about the same ones. Exit 3: do not restart; tell me what `setup` says setup needs, unless you already told me. If it reports manually_stopped: true, leave it stopped. Otherwise (exit 1) run `scripts/dsh-superagent --profile superagent --respect-stop restart`, which exits the same way: 0 means it recovered, so say nothing; 2 and 3 are reported as above; if it exits 1 or fails otherwise, read the newest .artifacts/dsh-superagent-superagent-*.log and the Troubleshooting section of docs/006-deployment.md, fix what you can, and tell me what was wrong and what you did.
-```
-
-`--respect-stop` preserves an intentional stop. Only `stop` writes the marker; `start` clears it. `restart` writes no marker, so the check can recover a restart whose shutdown timed out.
+A Source that is still starting counts as normal operation. So does a Feishu bot that setup could not check. Open `http://127.0.0.1:4317/`, then choose **Superagent** in the sidebar.
 
 ## Settings
 
@@ -149,8 +152,8 @@ Setup must succeed before polling or work starts. Overview lists missing require
 3. **Execution.** The directory root and a prepare command. To give each Ticket a checkout of the repository:
 
    ```sh
-   git -C /home/me/src/widgets fetch --no-tags "https://github.com/$DSH_SUPERAGENT_GITHUB_REPOSITORY.git" "${DSH_SUPERAGENT_GITHUB_PR_HEAD:-HEAD}:refs/dsh-superagent/$DSH_SUPERAGENT_TICKET" &&
-   git -C /home/me/src/widgets worktree add -b "agent/$DSH_SUPERAGENT_NAME" "$DSH_SUPERAGENT_DIR" "refs/dsh-superagent/$DSH_SUPERAGENT_TICKET"
+   git -C /home/me/src/widgets fetch --no-tags "https://github.com/$SUPERAGENT_GITHUB_REPOSITORY.git" "${SUPERAGENT_GITHUB_PR_HEAD:-HEAD}:refs/claude-superagent/$SUPERAGENT_TICKET" &&
+   git -C /home/me/src/widgets worktree add -b "agent/$SUPERAGENT_NAME" "$SUPERAGENT_DIR" "refs/claude-superagent/$SUPERAGENT_TICKET"
    ```
 
    List personal CLIs, such as one signed in to your own account, as blocked commands.
@@ -158,7 +161,7 @@ Setup must succeed before polling or work starts. Overview lists missing require
 
 ### Management API
 
-The panel uses a local HTTP API that agents can also call. `SETUP.md` uses it to save settings, and the service script reads `GET state`.
+The panel uses a local HTTP API that agents can also call. `SETUP.md` uses it to save settings, and the service script reads `GET health` and `GET state`.
 
 Send requests to `http://127.0.0.1:<port>/orchestrator/api/` with `x-orchestrator-request: 1`. The host must be `127.0.0.1:<port>` or `localhost:<port>`. Missing headers or an `Origin` from another site receive 403.
 
@@ -173,7 +176,7 @@ Agents may rely on these routes and fields. The other routes in `src/app/api.ts`
 | `GET sources` | Each Source's status: `state` (`missing`, `off`, `error`, `setup`, `starting`, `paused` or `ready`), the `health` of its parts, its setup `problem`, the last day's `stats`, the Triggers it `filtered` in that day, and the messages it `dropped` in that day, newest drop first, each with its `channel`, `preview`, `ticket` (`id` and `title`) when it was for one, its `thread` when the store has it, and `dropped.at` and `dropped.reason`, `channelGone` or `channelIgnored` |
 | `PUT settings/<block>` with `{"value": …, "revision": n}` | Saves one block: `saved`, the block's new `revision`, `policy_changed` and `restarting`. `value` is the whole block, as `GET settings` holds it; a missing key takes its default |
 | `POST executor/pause` with `{"paused": true}` or `false` | Pauses or resumes processing: `paused` |
-| `POST setup/check` | Runs setup again by restarting dsh-superagent: `restarting: true`. Refused when setup has nothing to fix |
+| `POST setup/check` | Runs setup again by restarting claude-superagent: `restarting: true`. Refused when setup has nothing to fix |
 | `POST policy-sync/<source id>` | Syncs that Source's allowed list now: `policy`, the Source's part as saved |
 | `GET prompts`, `PUT prompts` with `{"config", "baseRevision"}` | Reads the prompt configuration: `current`, with its `revision` and `config`, `defaults`, `sections`, the team sections in the order Sessions read them, `skillName`, the pattern of a team skill's name, `builtin`, the names a team skill cannot take, and `skillPrefix`, which Sessions load a skill's name under. Or saves it: the new `revision` |
 | `POST tickets/<id>/retry`, `POST tickets/<id>/stop` | Retries or stops a Ticket, as the panel does |
@@ -207,7 +210,7 @@ The blocks:
 Changing a repository or CLI runs the corresponding setup check first. A failed check returns 400 with details in `setup`. A successful account change, or any save while setup is pending, returns `restarting: true`. The API is temporarily unavailable while the application restarts.
 
 ```sh
-api=http://127.0.0.1:3082/orchestrator/api
+api=http://127.0.0.1:4317/orchestrator/api
 rev=$(curl -s -H 'x-orchestrator-request: 1' $api/settings | jq '.sources[] | select(.id == "github") | .revision')
 curl -s -X PUT -H 'x-orchestrator-request: 1' -H 'content-type: application/json' $api/settings/source:github \
   -d "{\"value\": {\"enabled\": true, \"config\": {\"repository\": \"acme/widgets\", \"cli\": \"$HOME/.local/bin/gh-agent\"}}, \"revision\": $rev}"
@@ -215,7 +218,7 @@ curl -s -X PUT -H 'x-orchestrator-request: 1' -H 'content-type: application/json
 
 ## Setup checks
 
-Setup uses the DeepSeek Harness subprocess service, as worker shells do. It removes environment variables whose names contain KEY, PASSWORD, SECRET or TOKEN.
+Setup runs its probes through the same subprocess service as worker shells. It removes environment variables whose names contain KEY, PASSWORD, SECRET or TOKEN.
 
 Setup verifies the GitHub repository and the agent's push access, writes the worker environment, and checks that git uses only the agent credentials for github.com. A Feishu setup failure disables only the Feishu Source.
 
@@ -224,7 +227,7 @@ The process environment that setup writes:
 - **Command shims** in `<stateDir>/worker-bin`, first on `PATH`: `gh` runs the agent's CLI; `lark-cli` runs the bot's CLI; blocked commands fail. A shim removes its own directory from `PATH` before it runs its target.
 - **git configuration** in `<stateDir>/worker-gitconfig`: replaces the operator's global and system git configuration. It selects the agent CLI as the github.com credential helper, rewrites GitHub SSH addresses to HTTPS and defines Git LFS filters. Personal git settings such as an HTTP proxy do not apply. No commit identity is set here, git never prompts for credentials, and `GH_TOKEN` and `GITHUB_TOKEN` are removed.
 
-A file in `worker-bin` or `worker-gitconfig` that dsh-superagent did not write stops setup. A Ticket directory inside a git repository whose own configuration adds credentials fails the Ticket.
+A file in `worker-bin` or `worker-gitconfig` that claude-superagent did not write stops setup. A Ticket directory inside a git repository whose own configuration adds credentials fails the Ticket.
 
 ## Try it
 
@@ -234,16 +237,13 @@ From an allowed GitHub account, open an Issue or post a comment containing `@<ag
 
 1. Wait until no Executor is in the middle of a turn.
 2. Back up `<stateDir>/orchestrator.sqlite`.
-3. Run `git pull && pnpm install && pnpm build`.
-4. Run `scripts/dsh-superagent restart` and inspect its status.
+3. Run `git pull && pnpm install && pnpm build`, as `superagent`.
+4. Check `claude --version` against the prerequisites.
+5. Run `scripts/superagent restart` and inspect its status.
 
 A restart ends running Assignments and starts replacements with recovery notes. Team text and overridden prompt parts are retained; parts without overrides follow the new defaults. Review parts marked **Default updated** after upgrading.
 
-A database migrated by a newer version cannot be opened by an older one. Rollback therefore requires the pre-upgrade backup. After upgrading DeepSeek Harness itself, restart the running instance so the panel loads matching artifacts.
-
-### Agent presets
-
-The worker and router presets move shell commands to the background after 5 seconds. A Session cannot load without its preset. Keep the `dsh-superagent-worker` and `dsh-superagent-router` rows in `cordis.patch.yml` while their Sessions are in use; otherwise resume fails with `agent-preset/not-found`.
+A database migrated by a newer version cannot be opened by an older one. Rollback therefore requires the pre-upgrade backup.
 
 ## Troubleshooting
 
@@ -251,24 +251,25 @@ Setup problems appear on the overview with a link to the fix, in the panel's lan
 
 | Symptom | Cause and fix |
 | --- | --- |
+| `status` exits 1 | The job is not loaded, has no process, does not answer, or its runtime reports an error. `launchctl print gui/$(id -u)/kr.ingstory.claude-superagent` shows the job; `scripts/superagent logs` shows the cause. Then `restart` |
+| `status` exits 2 | A part reports an error, which a restart does not fix: the output names each part with its detail; each part clears its own entry once it works again |
+| `status` exits 3 | Setup waits: the output says what is missing, and the overview links to the setting that fixes it |
+| `launchctl bootstrap` fails with `Input/output error` | The plist is invalid or the job is already loaded: run `plutil -lint` on it, or `scripts/superagent stop` first |
+| The job exits at once and respawns | Check `stderr.log`: usually a wrong path in `ProgramArguments`, `node` missing from `PATH`, or an invalid configuration |
+| `claude` is not signed in, or setup reports a Claude login problem | Sign in again as `superagent` (`claude`), in a GUI session so the keychain is reachable |
 | `The agent GitHub CLI is not set.` | Set the agent's CLI on the GitHub card |
 | `The agent GitHub CLI was not found.` | Set the wrapper's absolute path, or a command name on `PATH` |
-| `The agent GitHub CLI cannot read its account` | Sign the wrapper in with `auth login` |
+| `The agent GitHub CLI cannot read its account` | Sign the wrapper in with `auth login` as `superagent` |
 | `@… cannot read …` or `@… cannot push to …` | Give the agent account write access to the repository |
 | `The GitHub Source names no repository.` | Set the repository, `owner/name`, on the GitHub card |
 | A Ticket fails with `The prepare command failed: …` | The output names the cause, such as a wrong clone path; fix the command, then retry the Ticket |
-| `git does not read the github.com credential configuration dsh-superagent writes` | Install git 2.32 or later |
+| `git does not read the github.com credential configuration claude-superagent writes` | Install git 2.32 or later |
 | A Ticket fails with `The git configuration of the repository in … sets …` | Remove the named credential or `http.*.extraheader` settings from the clone's `.git/config` |
-| `… was not written by dsh-superagent` | Move the named file out of `<stateDir>/worker-bin` or `<stateDir>/worker-gitconfig`, or choose another `stateDir` |
+| `… was not written by claude-superagent` | Move the named file out of `<stateDir>/worker-bin` or `<stateDir>/worker-gitconfig`, or choose another `stateDir` |
 | `The bot lark-cli allows user identities` | Point the Feishu Source at a bot-only configuration, as in Feishu bot above |
 | `The bot lark-cli does not work.` or `The bot identity of app … is …` | Check the configuration's app id and secret |
 | `The Feishu bot is not a member of the chat.` | Add the bot to the chat in the chat's settings; the next attempt succeeds |
-| `status` exits 2 | A part reports an error, which a restart does not fix: `errors` names each part, as listed under Management API, with its detail; each part clears its own entry once it works again |
-| `status` exits 3 | Setup waits: `setup` says what is missing, and the overview links to the setting that fixes it |
-| `status` exits 1 | The service does not run, runs twice, does not answer, or its runtime reports an error; the output and the newest log say which |
-| `… timed out after 90 s`, `… was stopped by …`, `… exited with code …` or `… could not run: …` | A CLI failed without printing why; run the named program by hand as the operator's user to see its own message |
-| The panel says dsh-superagent is not answering | It is restarting, or did not start because of its configuration; the DeepSeek Harness log names the cause |
-| `dsh-superagent configuration has keys it does not use` (log) | Remove the named keys; the message says where each value lives now |
-| The log says the plugin is incompatible with the running dsh | Install a DeepSeek Harness version within the `engines.dsh` range |
-| The panel shows "Failed to load plugins" after a DeepSeek Harness upgrade | Restart the running instance |
+| `… timed out after 90 s`, `… was stopped by …`, `… exited with code …` or `… could not run: …` | A CLI failed without printing why; run the named program by hand as `superagent` to see its own message |
+| The panel says claude-superagent is not answering | It is restarting, or did not start because of its configuration; the log names the cause |
+| `claude-superagent configuration has keys it does not use` (log) | Remove the named keys; the message says where each value lives now |
 | Nothing happens after a mention | Check that the author is on the Source's allowed list, the Source is on, and processing is not paused. On GitHub, a mention added by editing an Issue's body is not received; mention the agent in a comment |

@@ -1,5 +1,7 @@
 /** Runs the shared backend contract against SdkBackend with a scripted stand-in for the SDK's `query`, and checks the options it passes. */
 import { randomUUID } from 'node:crypto'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { describe, expect, it } from 'vitest'
 import { z } from 'zod'
 import type { HookInput, Options, SDKMessage, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
@@ -189,6 +191,20 @@ describe('SdkBackend options', () => {
     const server = options.mcpServers!.sa as unknown as { type: string; name: string; alwaysLoad?: boolean; instance: unknown }
     expect(server).toMatchObject({ type: 'sdk', name: 'sa', alwaysLoad: true })
     expect(options.hooks?.PreToolUse?.[0]?.matcher).toBe('Bash')
+  })
+  it('gives the model an image result as MCP image content, and anything else as text', async () => {
+    const image = { type: 'image', data: 'aGVsbG8=', mimeType: 'image/png' }
+    const picture: HostTool = { name: 'picture', description: 'picture', schema: z.object({}), execute: async () => image }
+    const { options } = await open(new FakeSdk(), specFor(KEY), [picture, echo])
+    const server = options.mcpServers!.sa as unknown as { instance: { connect(transport: unknown): Promise<void> } }
+    const [near, far] = InMemoryTransport.createLinkedPair()
+    await server.instance.connect(far)
+    const client = new Client({ name: 'test', version: '0' })
+    await client.connect(near)
+    try {
+      expect((await client.callTool({ name: 'picture', arguments: {} })).content).toEqual([image])
+      expect((await client.callTool({ name: 'echo', arguments: { text: 'hi' } })).content).toEqual([{ type: 'text', text: '{"text":"hi"}' }])
+    } finally { await client.close() }
   })
   it('starts a new session with its id and resumes it once a message reached it', async () => {
     const sdk = new FakeSdk()
