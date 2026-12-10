@@ -14,18 +14,30 @@ let server: Server | undefined
 let health: Record<string, unknown> = {}
 let setup: unknown = null
 
-/** Fake launchctl: logs its arguments; `print` answers from `print.txt` and fails (113, as launchctl does) when that file is absent. */
+/**
+ * Fake launchctl: logs its arguments; `print` answers from `print.txt` and fails (113, as launchctl does) when that file is absent.
+ * `bootstrap` loads the job from `bootstrap.txt`, as launchd does, and a `print` that answered moves on to `next.txt`, as a job
+ * whose process starts a moment later; so the job's state follows the script's own calls rather than a timer of the spec.
+ */
 function fakeLaunchctl() {
   mkdirSync(join(home, 'bin'))
   const file = join(home, 'bin', 'launchctl')
   writeFileSync(file, `#!/bin/sh
 echo "$*" >> '${home}/launchctl.log'
-if [ "$1" = print ]; then [ -f '${home}/print.txt' ] && cat '${home}/print.txt' && exit 0; exit 113; fi
+if [ "$1" = bootstrap ] && [ -f '${home}/bootstrap.txt' ]; then mv '${home}/bootstrap.txt' '${home}/print.txt'; fi
+if [ "$1" = print ]; then
+  [ -f '${home}/print.txt' ] || exit 113
+  cat '${home}/print.txt'
+  if [ -f '${home}/next.txt' ]; then mv '${home}/next.txt' '${home}/print.txt'; fi
+  exit 0
+fi
 exit 0
 `)
   chmodSync(file, 0o755)
 }
-const loaded = (pid?: number) => writeFileSync(join(home, 'print.txt'), `${label} = {\n\tstate = running\n${pid ? `\tpid = ${pid}\n` : ''}}\n`)
+/** What `launchctl print` says of the loaded job, with its process id once it runs. */
+const job = (pid?: number) => `${label} = {\n\tstate = running\n${pid ? `\tpid = ${pid}\n` : ''}}\n`
+const loaded = (pid?: number) => writeFileSync(join(home, 'print.txt'), job(pid))
 const calls = () => existsSync(join(home, 'launchctl.log')) ? readFileSync(join(home, 'launchctl.log'), 'utf8').trim().split('\n') : []
 
 async function serve(): Promise<number> {
@@ -40,11 +52,14 @@ async function serve(): Promise<number> {
   return (server.address() as AddressInfo).port
 }
 
-/** Run the script against the fake server's port; returns the exit code and output. */
+/**
+ * Run the script against the fake server's port; returns the exit code and output. No spec waits out `--start-timeout`: the job's
+ * state follows the script's own launchctl calls, so it only bounds a run that would fail anyway.
+ */
 function run(port: number, ...args: string[]): Promise<{ code: number; out: string }> {
   writeFileSync(join(home, 'config.json'), JSON.stringify({ port }))
   return new Promise(resolve => {
-    execFile(script, [...args, '--config', join(home, 'config.json'), '--start-timeout', '1'],
+    execFile(script, [...args, '--config', join(home, 'config.json'), '--start-timeout', '10'],
       { env: { ...process.env, HOME: home, PATH: `${join(home, 'bin')}:${process.env.PATH}` } },
       (error, stdout, stderr) => resolve({ code: error ? (error as { code?: number }).code ?? 1 : 0, out: stdout + stderr }))
   })
@@ -99,9 +114,11 @@ it('start bootstraps an unloaded job from the LaunchAgents plist, then reports i
   expect(calls().some(call => call.startsWith('bootstrap'))).toBe(false)
   mkdirSync(join(home, 'Library', 'LaunchAgents'), { recursive: true })
   writeFileSync(join(home, 'Library', 'LaunchAgents', `${label}.plist`), '<plist/>')
-  const starter = run(port, 'start')
-  setTimeout(() => loaded(4242), 300)
-  expect((await starter).code).toBe(0)
+  // The bootstrap loads the job, whose process the next look finds running: the start waits for it.
+  writeFileSync(join(home, 'bootstrap.txt'), job())
+  writeFileSync(join(home, 'next.txt'), job(4242))
+  expect((await run(port, 'start')).code).toBe(0)
+  expect(calls().filter(call => call.startsWith('print')).length).toBeGreaterThanOrEqual(3)
   expect(calls().some(call => call === `bootstrap gui/${process.getuid!()} ${join(home, 'Library', 'LaunchAgents', `${label}.plist`)}`)).toBe(true)
 })
 

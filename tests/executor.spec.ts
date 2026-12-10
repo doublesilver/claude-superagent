@@ -48,6 +48,8 @@ function setup(max = 3) {
       await handle.send({ uuid: messageUuid(session, request), text, delivery: mode })
     }),
     promptedId: (session: string, requestId: string) => messageUuid(session, requestId),
+    // Every message this fixture sends stands for one of the host's.
+    sentByHost: () => true,
     relay: vi.fn(), holds: vi.fn(async () => false),
   }
   const open = () => [...tickets.values()].filter(ticket => !ticket.ended)
@@ -132,6 +134,23 @@ it('closes the session at the limit when the backend cannot stop one task, and a
   expect(h.executor.activeCount()).toBe(0)
   const resumed = await h.sessions.ensure('worker-t1')
   expect(resumed.status()).toBe('idle')
+})
+
+it('keeps subagents at the limit, but closes the session and says so when the backend cannot stop a single shell job', async () => {
+  const h = setup()
+  h.add(ticketOf('t1'))
+  const handle = await h.turn('t1', { text: 'working', tasks: [{ id: 'job', kind: 'local_bash', description: 'pnpm dev', afterTurn: true },
+    { id: 'sub', kind: 'local_agent', description: 'review', afterTurn: true }] })
+  const stop = vi.spyOn(handle, 'stopTask').mockResolvedValue(false)
+  await flush(30 * MIN)
+  // Only the shell job was asked to stop; the subagent was never a target.
+  expect(stop.mock.calls.map(([id]) => id)).toEqual(['job'])
+  expect(handle.status()).toBe('closed')
+  const summary = h.engine.report.mock.calls[0]![1].summary
+  expect(summary).toContain('could not stop a single task')
+  expect(summary).toContain('job (pnpm dev)')
+  expect(summary).toContain('sub (review)')
+  expect(h.sessions.prompt).not.toHaveBeenCalledWith('worker-t1', expect.stringMatching(/^killed:/), expect.any(String), expect.anything())
 })
 
 it('frees the slot at a handoff, keeps the Report, stops subagents and leaves a shell job running without the 30-minute limit', async () => {

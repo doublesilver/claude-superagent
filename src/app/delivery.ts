@@ -18,6 +18,8 @@ export const promptedUuid = (sessionKey: string, requestId: string): string => m
 export class SessionDelivery {
   private readonly pending = new Map<string, Set<string>>()
   private readonly consumed = new Map<string, Set<string>>()
+  /** The uuids this instance handed to each session, kept past their consumption, so a message someone else wrote is told apart. */
+  private readonly sent = new Map<string, Set<string>>()
   private readonly unsubscribe: () => void
   constructor(backend: Pick<ClaudeBackend, 'on'>, private readonly store: Pick<Store, 'get' | 'set'>) {
     this.unsubscribe = backend.on(event => { this.observe(event) })
@@ -48,10 +50,15 @@ export class SessionDelivery {
     return this.pending.get(sessionKey)?.has(uuid) === true || this.delivered(sessionKey).has(uuid)
   }
   /**
+   * Whether this instance handed the message `uuid` to session `sessionKey`; false for one someone else wrote into the session,
+   * such as a person. Only the latest `DELIVERED_LIMIT` messages per session are known.
+   */
+  sentByUs(sessionKey: string, uuid: string): boolean { return this.sent.get(sessionKey)?.has(uuid) === true }
+  /**
    * Delivers once to the session's input as `queue` (next turn), `steer` (the running turn) or `inject` (recorded without waking
    * the model; the summary labels it), unless the session already holds it; `target.open` is called only then, so a request that
-   * was delivered before does not start a process. `authorize` runs before anything is sent and `accepted` once the message is
-   * held, whether sent now or before.
+   * was delivered before does not start a process. `authorize` runs first, and again right before the message is sent, since the
+   * session may take a while to (re)start; `accepted` runs once the message is held, whether sent now or before.
    */
   async send(target: { key: string; open(): Promise<SessionHandle> }, requestId: string, text: string,
     mode: 'queue' | 'steer' | { inject: string }, signal: AbortSignal, authorize?: () => void, accepted?: () => void): Promise<void> {
@@ -67,6 +74,12 @@ export class SessionDelivery {
       try {
         const handle = await target.open()
         signal.throwIfAborted()
+        authorize?.()
+        // Recorded before the write, because a backend may report the message consumed while it is written.
+        let sent = this.sent.get(sessionKey)
+        if (!sent) { sent = new Set(); this.sent.set(sessionKey, sent) }
+        sent.add(uuid)
+        while (sent.size > DELIVERED_LIMIT) sent.delete(sent.values().next().value!)
         await handle.send({ uuid, text, delivery: typeof mode === 'object' ? { inject: mode.inject } : mode })
       } catch (error) {
         waiting.delete(uuid)

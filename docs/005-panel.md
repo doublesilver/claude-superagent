@@ -1,6 +1,6 @@
 # 005 Panel
 
-Open **Superagent** in the DeepSeek Harness Web sidebar to supervise the agent. The panel prioritizes work that needs a person, then system health and history. This document builds on [000 Philosophy](000-philosophy.md) through [004 Prompts](004-prompts.md).
+Open the panel at `http://127.0.0.1:<port>/` (port 4317 by default) to supervise the agent. It is a standalone page served by the same process as the agent, and only on the loopback address: a request whose `Host` header is not loopback is refused. The panel prioritizes work that needs a person, then system health and history. This document builds on [000 Philosophy](000-philosophy.md) through [004 Prompts](004-prompts.md).
 
 ## Three questions
 
@@ -39,7 +39,15 @@ Ticket details show the originating Trigger, Decision and reason, scope and Poli
 - **Prompts:** **Edit** changes team sections, built-in parts and skills. **Full prompt** shows the assembled text and compares it with saved text or defaults. **History** lists versions. Edited built-in parts are marked changed and can be reset; templates list their required placeholders.
 
   An upgrade that changes an overridden default marks it **Default updated** (默认内容已更新). The panel compares the old and new defaults above the team's text. If the old default was not recorded, it compares the team's text with the new default instead. Choose **Keep my text** or **Use the new default**. Overrides for removed parts are listed below the tab bar and dropped on the next save.
-- **Deployment:** startup problems with **Check again**, the state directory and machine limits. Saved limits apply without restart. The DeepSeek Harness Plugin Manager exposes the same page.
+- **Deployment:** startup problems with **Check again**, the state directory and machine limits. Saved limits apply without restart.
+
+## Session transcripts
+
+**Open Session** on a Ticket and **Open main Session** on the overview show a transcript page: the user and assistant messages and the tool calls of the Session's Claude session file, which refreshes while the Session runs. **Copy claude --resume command** puts `claude --resume <session id>` on the clipboard, so a person can continue the Session in a terminal as the OS user that runs the host. What happens when this overlaps the host's own process for the same Session is not verified.
+
+## Language
+
+The panel shows Chinese, English or Korean. `?lang=zh`, `?lang=en` or `?lang=ko` in the address selects one and is remembered; otherwise the panel follows the browser's language and falls back to English. The glossary pairs the current language with English, or with Chinese when the panel is in English.
 
 ## Search
 
@@ -55,4 +63,4 @@ Search also finds Threads by references such as `#12` or a GitHub URL, and Ticke
 4. **Domain structure.** The panel uses the domain terms. Internal identifiers appear only in folded details, and names replace identifiers where they can be resolved.
 5. **Honest state.** A count equals the length of the list it links to, and no state contradicts another fact.
 6. **Quiet by default.** Healthy states take no extra space. Problems must be actionable; a one-off network error is not enough. Rows needing a person offer their action directly. Keep page explanations to one sentence and put further detail in the (?) tooltip. Destructive actions require confirmation.
-7. **Consistent controls.** Use DeepSeek Harness design tokens and control behavior. The same information should look the same throughout the panel. Each settings block has one save bar, visible only while changes exist, a save runs or a save fails.
+7. **Consistent controls.** Use one set of design tokens and controls. The same information should look the same throughout the panel. Each settings block has one save bar, visible only while changes exist, a save runs or a save fails.

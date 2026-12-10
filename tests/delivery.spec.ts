@@ -115,12 +115,44 @@ it('runs authorize before delivery, accepted for a request already held, and sto
   const calls: string[] = []
   await sessions.prompt(WORKER, 'request', 'hello', 'steer', () => calls.push('authorize'), () => calls.push('accepted'))
   await sessions.prompt(WORKER, 'request', 'hello', 'steer', () => calls.push('authorize'), () => calls.push('accepted'))
-  expect(calls).toEqual(['authorize', 'accepted', 'authorize', 'accepted'])
+  // A request not yet held is authorized again right before it is sent; a held one only once.
+  expect(calls).toEqual(['authorize', 'authorize', 'accepted', 'authorize', 'accepted'])
   const refused = f.make()
   await expect(refused.prompt(WORKER, 'other', 'hello', 'steer', () => { throw new Error('not allowed') })).rejects.toThrow('not allowed')
   expect(await refused.holds(WORKER, 'other')).toBe(false)
   f.lifetime.abort()
   await expect(sessions.prompt(WORKER, 'later', 'hello', 'steer')).rejects.toThrow()
+})
+
+it('checks authorize again once the session is open, so a request refused meanwhile is not sent', async () => {
+  const f = fixture()
+  const handle = await f.make().ensure(WORKER, '/tmp/work', 'T1', 'worker')
+  const send = vi.spyOn(handle, 'send')
+  const delivery = new SessionDelivery(f.backend, { get: () => undefined, set: () => {} })
+  const opening = Promise.withResolvers<typeof handle>()
+  let allowed = true
+  const sending = delivery.send({ key: WORKER, open: () => opening.promise }, 'request', 'hello', 'steer', f.lifetime.signal,
+    () => { if (!allowed) throw new Error('The ticket ended') })
+  // The ticket ends while its Session (re)starts.
+  allowed = false
+  opening.resolve(handle)
+  await expect(sending).rejects.toThrow('The ticket ended')
+  expect(send).not.toHaveBeenCalled()
+  expect(delivery.holds(WORKER, 'request')).toBe(false)
+  delivery.dispose()
+})
+
+it('tells the messages it sent from those someone else wrote into the session', async () => {
+  const f = fixture()
+  const sessions = f.make()
+  const handle = await sessions.ensure(WORKER, '/tmp/work', 'T1', 'worker')
+  await sessions.prompt(WORKER, 'request', 'hello', 'steer')
+  await handle.send({ uuid: 'typed', text: 'by hand', delivery: 'queue' })
+  await handle.whenIdle()
+  expect(sent(f)).toEqual([messageUuid(WORKER, 'request'), 'typed'])
+  expect(sessions.sentByHost(WORKER, messageUuid(WORKER, 'request'))).toBe(true)
+  expect(sessions.sentByHost(WORKER, 'typed')).toBe(false)
+  expect(sessions.sentByHost(MASTER, messageUuid(WORKER, 'request'))).toBe(false)
 })
 
 it('fails for a session that was never opened', async () => {

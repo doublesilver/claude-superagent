@@ -72,7 +72,7 @@ export interface ExecutorHost {
   readonly machine: Pick<Machine, 'stateDir'>
   readonly lifetime: AbortSignal
   /** Session manager for worker sessions and for relaying worker reports to the main Session. */
-  readonly sessions: Pick<Sessions, 'ensure' | 'prompt' | 'promptedId' | 'relay' | 'holds'>
+  readonly sessions: Pick<Sessions, 'ensure' | 'prompt' | 'promptedId' | 'sentByHost' | 'relay' | 'holds'>
   closing(): boolean
   /** Whether processing is paused, which holds launches and input deliveries. */
   paused(): boolean
@@ -222,6 +222,11 @@ export class ClaudeExecutor implements Executor {
   private readonly stopping = new Map<string, Promise<void>>()
   /** The tasks workers left to a person when they handed off, by ticket. */
   private readonly left = new Map<string, Set<string>>()
+  /**
+   * When a message the host did not send, such as one a person wrote directly into a worker's Session, last reached it, by ticket.
+   * The ticket does not record such a message, and the backend tells it apart only as a `consumed` uuid the host never sent.
+   */
+  private readonly personal = new Map<string, string>()
   /** Tickets whose worker went idle and whose look at it has not yet started, so several turn ends before the idle make one look. */
   private readonly idling = new Set<string>()
   /** The timers of workers that go on after a passing failure, which dispose clears. */
@@ -370,7 +375,7 @@ export class ClaudeExecutor implements Executor {
         if (handle && !ownTurn) await handle.interrupt().catch(() => {})
         if (handle) await stopBackground(handle)
       })())
-      this.left.delete(ticket.id)
+      this.left.delete(ticket.id); this.personal.delete(ticket.id)
     })
   }
   /** A stop of a ticket's background work, which a launch or a delivery of the ticket waits for while it runs. */
@@ -392,7 +397,7 @@ export class ClaudeExecutor implements Executor {
   async shutdown(): Promise<void> {
     const handles = this.host.store.tickets.list().map(ticket => this.host.backend.get(workerSessionId(ticket.id)))
       .filter((handle): handle is SessionHandle => handle !== undefined)
-    this.left.clear()
+    this.left.clear(); this.personal.clear()
     await until(Promise.allSettled(handles.map(handle => handle.close({ graceMs: SHUTDOWN_STOP_MS }))), undefined, SHUTDOWN_STOP_MS)
   }
   /** Number of open tickets whose worker holds a worker slot: its turn runs, or its background tasks still run after its turn ended. */
@@ -468,7 +473,10 @@ export class ClaudeExecutor implements Executor {
     const ticketId = ticketOfSession(event.key)
     if (ticketId === undefined) return
     if (event.type === 'turn-started') { this.settling.get(ticketId)?.abort(); return }
-    if (event.type === 'consumed') { this.consumed(ticketId, event.uuids); return }
+    if (event.type === 'consumed') {
+      if (event.uuids.some(uuid => !this.host.sessions.sentByHost(event.key, uuid))) this.personal.set(ticketId, now())
+      this.consumed(ticketId, event.uuids); return
+    }
     if (event.type !== 'turn-ended' && !(event.type === 'exited' && event.error)) return
     const ticket = this.host.store.tickets.get(ticketId)
     const assignment = ticket && runningAssignment(ticket)
@@ -611,8 +619,11 @@ export class ClaudeExecutor implements Executor {
     }
     const before = live()
     if (!before || this.host.closing()) return
+    // A turn a person started in the Session after the worker's last report is the person's work, whose background work goes on
+    // as any turn's does (docs/003); a report the worker makes in that turn hands off again.
+    const report = runningAssignment(before)?.report, person = this.personal.get(ticket.id)
     // The worker read what reached it before a turn that ended: one it handed off with, or one whose background work ended.
-    if (handedOff(before)) {
+    if (handedOff(before) && !(report && person && person > report.at)) {
       this.host.engine.turnEnded(ticket.id, idle.id)
       this.handOff(ticket.id, handle)
       return
@@ -633,18 +644,25 @@ export class ClaudeExecutor implements Executor {
     if (quiet) this.host.engine.turnEnded(ticket.id, idle.id)
     let stopped = ''
     if (!quiet) {
-      // Its tasks that ran past the limit are stopped, or its session closed when the backend cannot stop one task, which a
-      // later delivery resumes. The worker is told at its next turn.
+      // Its shell jobs that ran past the limit are stopped, which the worker is told at its next turn; its subagents go on
+      // (docs/003). A backend that cannot stop one task closes the session instead, which ends the subagents too; a later
+      // delivery resumes it.
       const minutes = BACKGROUND_LIMIT_MS / 60_000
       const tasks = runningTasks(handle, left)
-      if (tasks.length) {
-        const names = tasks.map(task => task.name)
-        const how = await stopTasks(handle, tasks, true)
-        if (how === 'stopped') {
-          const note = `Your background tasks ran ${minutes} minutes after your turn ended and were stopped: ${names.join(', ')}.`
-          void this.background(this.host.sessions.prompt(workerSessionId(ticket.id), `killed:${names.join(',')}`, note, { inject: 'Background tasks stopped' }))
+      const jobs = tasks.filter(task => task.kind !== 'local_agent'), agents = tasks.filter(task => task.kind === 'local_agent')
+      const names = (list: readonly { name: string }[]) => list.map(task => task.name).join(', ')
+      const how = jobs.length ? await stopTasks(handle, jobs, true) : 'stopped'
+      if (how === 'closed') {
+        stopped = `Background tasks ran ${minutes} minutes after the worker's turn ended. The backend could not stop a single task, so `
+          + `the worker's session was closed, which stopped all of them: ${names(tasks)}.`
+      } else {
+        if (jobs.length) {
+          const note = `Your background tasks ran ${minutes} minutes after your turn ended and were stopped: ${names(jobs)}.`
+          void this.background(this.host.sessions.prompt(workerSessionId(ticket.id), `killed:${jobs.map(task => task.name).join(',')}`, note,
+            { inject: 'Background tasks stopped' }))
         }
-        stopped = `Background tasks ran ${minutes} minutes after the worker's turn ended and were stopped: ${names.join(', ')}.`
+        stopped = [jobs.length ? `Background tasks ran ${minutes} minutes after the worker's turn ended and were stopped: ${names(jobs)}.` : '',
+          agents.length ? `Subagents still ran ${minutes} minutes after the worker's turn ended and go on: ${names(agents)}.` : ''].filter(Boolean).join(' ')
       }
     }
     // The worker may have reported while its turn ended; a blocked or failed report a person's message has lifted is stale.

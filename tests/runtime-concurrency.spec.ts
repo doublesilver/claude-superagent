@@ -379,8 +379,7 @@ describe('a worker whose work runs in the background', () => {
   it('frees the slot of a worker that asks a person a question with a progress report', async () => {
     await handsOff({ state: 'progress', summary: 'The server runs.', human_action: 'Does the button look right?' })
   })
-  // DEFECT: a turn a person starts in the worker's Session after a hand-off is handed off again at its idle, which stops its subagents (docs/003).
-  it.fails('leaves the background work of a turn a person started in the worker\'s Session after a hand-off to that turn', async () => {
+  it('leaves the background work of a turn a person started in the worker\'s Session after a hand-off to that turn', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
     await h.runTool(one.sessionId, 'orchestrator_report', { state: 'blocked', summary: 'Which color?' }); await h.runtime.idle()
     await idle(one.sessionId)
@@ -520,8 +519,7 @@ describe('a worker whose work runs in the background', () => {
       text: `Your background tasks ran 30 minutes after your turn ended and were stopped: ${job} (pnpm test).` }))
     expect(h.relays(h.runtime.masterId).at(-1)).toMatchObject({ kind: 'worker_report', state: 'waiting' })
   })
-  // DEFECT: docs/003 and PORT-PLAN W0 correction 1 keep the subagents at the limit, but `workerIdle` stops every task it runs.
-  it.fails('leaves its subagents running when the jobs ran 30 minutes after the turn ended', async () => {
+  it('leaves its subagents running when the jobs ran 30 minutes after the turn ended', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
     const job = startJob(one.sessionId, 'job', 'pnpm test'), child = startAgent(one.sessionId)
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
@@ -529,15 +527,22 @@ describe('a worker whose work runs in the background', () => {
     await waiting(one.ticket.id)
     expect(running(one.sessionId)).not.toContain(job)
     expect(running(one.sessionId)).toContain(child)
+    // The report names the job that was stopped and the subagent that goes on.
+    expect(latestAssignment(h.runtime.store.tickets.get(one.ticket.id)!)?.report?.summary).toBe('The tests run in the background.\n\n'
+      + `Background tasks ran 30 minutes after the worker's turn ended and were stopped: ${job} (pnpm test). `
+      + `Subagents still ran 30 minutes after the worker's turn ended and go on: ${child} (agent ${child}).`)
   })
-  // DEFECT: same cause; the report must also say that the subagents still run, not that they were stopped.
-  it.fails('says a worker\'s subagents still run when only they ran 30 minutes after the turn ended', async () => {
+  it('says a worker\'s subagents still run when only they ran 30 minutes after the turn ended', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
     const child = startAgent(one.sessionId)
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     try { await finish(one.sessionId); await minutes(30) } finally { vi.useRealTimers() }
     await waiting(one.ticket.id)
     expect(running(one.sessionId)).toContain(child)
+    expect(latestAssignment(h.runtime.store.tickets.get(one.ticket.id)!)?.report?.summary)
+      .toBe(`Subagents still ran 30 minutes after the worker's turn ended and go on: ${child} (agent ${child}).`)
+    // Nothing was stopped, so the worker is told of nothing.
+    expect(h.injected(one.sessionId).filter(call => call.label === 'Background tasks stopped')).toEqual([])
   })
   it('holds a delivery that reached a worker while a hand-off stopped its subagents until the stop ended', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))

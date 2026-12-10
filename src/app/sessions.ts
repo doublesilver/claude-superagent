@@ -135,6 +135,8 @@ export class Sessions {
   }
   /** The uuid of the message `prompt` delivers to `sessionId` under `requestId`, which the backend's `consumed` events name it by. */
   promptedId(sessionId: string, requestId: string): string { return promptedUuid(sessionId, requestId) }
+  /** Whether the message `uuid` a `consumed` event of `sessionId` names is one this host sent; false for one a person wrote into the session. */
+  sentByHost(sessionId: string, uuid: string): boolean { return this.deliveries.sentByUs(sessionId, uuid) }
   private async reach(id: string, injecting: boolean): Promise<SessionHandle> {
     let handle = this.host.backend.get(id)
     if (handle?.status() === 'closed') handle = undefined
