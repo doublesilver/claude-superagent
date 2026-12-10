@@ -190,6 +190,9 @@ describe('isolation settings', () => {
     for (const path of agent) {
       expect(worker.permissions.deny).toEqual(expect.arrayContaining([`Read(/${path})`, `Read(/${path}/**)`]))
       expect(worker.sandbox.filesystem.denyRead).not.toContain(path)
+      // The Read deny rules reach the sandbox on Claude Code 2.1.341 (spike: python open() failed), so only allowRead keeps a worker's gh working.
+      expect(worker.sandbox.filesystem.allowRead).toContain(path)
+      expect(router.sandbox.filesystem.allowRead).not.toContain(path)
       expect(router.permissions.deny).toEqual(expect.arrayContaining([`Read(/${path})`, `Read(/${path}/**)`]))
       expect(router.sandbox.filesystem.denyRead).toContain(path)
     }

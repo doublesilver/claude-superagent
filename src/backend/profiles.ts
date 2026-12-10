@@ -230,7 +230,9 @@ export function isolationSettings(options: IsolationOptions): Record<string, unk
       ...router ? {} : { enableWeakerNetworkIsolation: true },
       // sandboxing "denyRead/allowRead": where read rules overlap the narrower path applies, so the whole area is denied and the
       // session's own directory and the shared entries re-opened; that also covers worktrees created after this session started.
-      filesystem: { denyRead: [...new Set([...areas, ...denyRead])], allowRead: [cwd, ...readable], denyWrite,
+      // A worker's `gh` and `git push` read the agent's credential directories, but Claude Code folds the `Read` deny rules below into the
+      // sandbox's read denial, so without the re-open here every `gh` call fails with `operation not permitted` (E2E run 2); the Read tool stays denied.
+      filesystem: { denyRead: [...new Set([...areas, ...denyRead])], allowRead: [cwd, ...readable, ...router ? [] : agentSecrets], denyWrite,
         ...options.cacheDir ? { allowWrite: [options.cacheDir] } : {} },
       // No `allowLocalBinding`: off, sandboxed commands on macOS cannot connect to localhost, where the management API listens
       // (settings-reference `sandbox.network.allowLocalBinding`).
