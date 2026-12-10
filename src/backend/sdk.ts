@@ -2,6 +2,7 @@
 import { createSdkMcpServer, getSessionInfo, getSessionMessages, query, tool } from '@anthropic-ai/claude-agent-sdk'
 import type { HookCallback, Options, SDKMessage, SDKUserMessage, SettingSource } from '@anthropic-ai/claude-agent-sdk'
 import { toBackendError } from './errors.ts'
+import { noWaitRefusal } from './bash-guard.ts'
 import { MCP_SERVER, toRawShape, toolContent } from './host-tools.ts'
 import { sessionUuid } from './ids.ts'
 import { profileEnv, roleOptions } from './profiles.ts'
@@ -28,9 +29,6 @@ export interface SdkBackendOptions {
 const DEFAULT_MODELS = [{ id: 'opus', label: 'Opus' }, { id: 'sonnet', label: 'Sonnet' }, { id: 'haiku', label: 'Haiku' }]
 /** Longest foreground command a router session may ask for before the guard refuses it. */
 const NO_WAIT_TIMEOUT_MS = 30_000
-const NO_WAIT = 'Reports, follow_up notices, new candidates and a background job\'s end arrive by themselves as messages; end the turn instead of waiting for them.'
-/** `sleep` at a command position: the start, after ; & | ( { ! ` or a newline, or after a keyword or a command that runs it. */
-const SLEEP = /(?:^|[;&|({!`\n]|\b(?:do|then|else|elif|if|while|until|time|exec|nohup|command|env)\s)\s*(?:\S*\/)?sleep\b/
 const SPAWN_CODE = /\b(ENOENT|EACCES|ENOEXEC|EPERM)\b/
 const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
@@ -53,7 +51,8 @@ export function bashHook(profile: ToolProfile): HookCallback {
     const deny = (reason: string) => ({ hookSpecificOutput: { hookEventName: 'PreToolUse' as const, permissionDecision: 'deny' as const, permissionDecisionReason: reason } })
     if (runsBlocked(command, profile.disallowedTools)) return deny('This command is blocked in this installation.')
     const background = args.run_in_background === true
-    if (profile.noWaitGuard && (SLEEP.test(command) || !background && typeof args.timeout === 'number' && args.timeout > NO_WAIT_TIMEOUT_MS)) return deny(NO_WAIT)
+    const refusal = profile.noWaitGuard ? noWaitRefusal(args, NO_WAIT_TIMEOUT_MS) : undefined
+    if (refusal) return deny(refusal)
     if (background || typeof args.timeout === 'number' && args.timeout <= profile.bashForegroundCapMs) return {}
     return { hookSpecificOutput: { hookEventName: 'PreToolUse' as const, permissionDecision: 'allow' as const,
       updatedInput: { ...args, timeout: profile.bashForegroundCapMs } } }

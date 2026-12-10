@@ -5,6 +5,7 @@
  * Arguments: `--cap-ms <n>`, and for the router `--no-wait --no-wait-max-ms <n>`.
  */
 import { pathToFileURL } from 'node:url'
+import { noWaitRefusal } from './bash-guard.ts'
 
 /** The hook limits. */
 export interface HookOptions {
@@ -19,7 +20,6 @@ export type HookDecision =
   | { action: 'deny'; reason: string }
   | { action: 'allow'; input: Record<string, unknown> }
 
-const SLEEP = /(?:^|[;&|(`]|\$\()\s*sleep(?:\s|$)/
 /** Decides for one PreToolUse event (the JSON `claude` writes to the hook's stdin). */
 export function decideBash(event: unknown, options: HookOptions): HookDecision {
   const body = event && typeof event === 'object' ? event as Record<string, unknown> : {}
@@ -27,8 +27,8 @@ export function decideBash(event: unknown, options: HookOptions): HookDecision {
   const input = body.tool_input && typeof body.tool_input === 'object' ? { ...body.tool_input as Record<string, unknown> } : {}
   const timeout = typeof input.timeout === 'number' ? input.timeout : undefined
   if (options.noWait) {
-    if (typeof input.command === 'string' && SLEEP.test(input.command)) return { action: 'deny', reason: 'sleep is not allowed here: a long wait would hold back new messages. Check again on a later turn instead.' }
-    if (timeout !== undefined && timeout > options.noWaitMaxMs) return { action: 'deny', reason: `timeout above ${options.noWaitMaxMs} ms is not allowed here: do not wait on long commands.` }
+    const refusal = noWaitRefusal(input, options.noWaitMaxMs)
+    if (refusal) return { action: 'deny', reason: refusal }
   }
   if (timeout === undefined || timeout > options.capMs) input.timeout = options.capMs
   return { action: 'allow', input }

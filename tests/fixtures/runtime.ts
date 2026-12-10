@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { vi, type Mock } from 'vitest'
 import { FakeBackend, type TurnScript } from '../../src/backend/fake.ts'
-import type { HostTool, OutboundMessage, SessionHandle, SessionKey, SessionSpec } from '../../src/backend/types.ts'
+import type { HostTool, OutboundMessage, SessionHandle, SessionKey, SessionSpec, TaskInfo } from '../../src/backend/types.ts'
 import { Runtime, type RuntimeOptions } from '../../src/app/runtime.ts'
 import { apiHandler } from '../../src/app/http.ts'
 import { Store } from '../../src/app/store.ts'
@@ -60,6 +60,15 @@ export class HeldBackend extends FakeBackend {
   }
   /** Whether a turn of `key` is held open. */
   holding(key: SessionKey): boolean { return this.turns.has(key) }
+  /** The model of `key` starts a background task during its turn, which outlives the turn until `finishTask` or a stop. */
+  startTask(key: SessionKey, task: { id: string; kind?: string; description?: string }): void {
+    const tasks = (this.get(key) as unknown as { tasks: Map<string, TaskInfo> }).tasks
+    const info: TaskInfo = { id: task.id, startedAt: this.now().toISOString(), ...task.kind ? { kind: task.kind } : {}, ...task.description ? { description: task.description } : {} }
+    tasks.set(task.id, info)
+    this.emit({ type: 'task', key, taskId: task.id, status: 'started', info })
+  }
+  /** The open turn of `key` takes the messages that wait for it into its history, as its next step does, without ending. */
+  step(key: SessionKey): void { (this.get(key) as unknown as { consume(consumed: string[]): void }).consume([]) }
 }
 
 /** One message the Runtime sent to a session. `mode` is `inject` for a notice that does not wake the model. */
@@ -76,6 +85,11 @@ export function recordBackend(backend: FakeBackend) {
   const specs = new Map<SessionKey, SessionSpec>()
   const opened: SessionSpec[] = []
   const deliveries = vi.fn<(sent: Sent) => void>()
+  const faults = new Map<string, { error: Error; times: number }>()
+  /** Makes the next `times` messages of `mode` to `sessionId` fail with `error` (until cleared, by default); no `error` clears it. A failed message is not in `deliveries`. */
+  const failSends = (sessionId: string, mode: Sent['mode'], error?: Error, times = Infinity) => {
+    if (error) faults.set(`${sessionId}:${mode}`, { error, times }); else faults.delete(`${sessionId}:${mode}`)
+  }
   const open = backend.open.bind(backend)
   const wrapped = new WeakSet<object>()
   vi.spyOn(backend, 'open').mockImplementation(async (spec, hostTools, signal) => {
@@ -89,6 +103,8 @@ export function recordBackend(backend: FakeBackend) {
       const send = handle.send.bind(handle)
       handle.send = async (message: OutboundMessage) => {
         const { delivery } = message
+        const fault = faults.get(`${spec.key}:${typeof delivery === 'object' ? 'inject' : delivery}`)
+        if (fault && fault.times-- > 0) throw fault.error
         deliveries({ sessionId: spec.key, mode: typeof delivery === 'object' ? 'inject' : delivery, id: message.uuid, text: message.text,
           ...typeof delivery === 'object' ? { label: delivery.inject } : {} })
         return send(message)
@@ -107,7 +123,7 @@ export function recordBackend(backend: FakeBackend) {
     .map(call => { try { return JSON.parse(call.text) as Record<string, unknown> } catch { return { text: call.text } as Record<string, unknown> } })
   /** Notices injected into `sessionId`. */
   const injected = (sessionId: string) => deliveries.mock.calls.map(([call]) => call).filter(call => call.sessionId === sessionId && call.mode === 'inject')
-  return { tools, handles, specs, opened, deliveries, runTool, relays, injected }
+  return { tools, handles, specs, opened, deliveries, runTool, relays, injected, failSends }
 }
 
 /** What setup's worker probes print, by argv (without the leading `env PATH=…`); an Error makes the command fail with its message. */
@@ -142,7 +158,8 @@ export function setupAnswers(directory: string, agent: string, bot: string): Ans
 export const TEST_ENVIRONMENT: NodeJS.ProcessEnv = { PATH: '/usr/bin:/bin', HOME: '/home/tester', USER: 'tester', LANG: 'en_US.UTF-8', TMPDIR: '/tmp',
   ANTHROPIC_API_KEY: 'test-sk-not-a-key', GH_TOKEN: 'test-not-a-token', SHELL: '/bin/zsh' }
 /** A silent logger whose calls a spec can inspect. */
-export const quietLogger = () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn() })
+type LogFn = Mock<(...args: unknown[]) => void>
+export const quietLogger = (): { info: LogFn, warn: LogFn, error: LogFn } => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn() })
 
 /** A Runtime on `backend` with the fixture's defaults for what the options leave out. */
 export function createRuntime(options: Pick<RuntimeOptions, 'backend' | 'subprocess' | 'machine'> & Partial<RuntimeOptions>): Runtime {
@@ -181,7 +198,7 @@ export async function startRuntime(seed?: (store: Store) => void, options: { bac
   seeded.saveSettings(SettingsSchema.parse({ ...seeded.settings(), sources }))
   seed?.(seeded)
   seeded.close()
-  const restart = vi.fn()
+  const restart: Mock<() => void> = vi.fn()
   const runtime = createRuntime({ backend, subprocess: subprocess as unknown as Subprocess, machine: testMachine({ stateDir: directory }), restart })
   await runtime.ready
   runtime.sources.register(feishuKind); runtime.sources.register(githubKind)

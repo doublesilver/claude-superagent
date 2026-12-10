@@ -1,5 +1,7 @@
 import { request } from 'node:http'
+import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { afterEach, expect, it } from 'vitest'
 import { z } from 'zod'
 import { ManagementServer } from '../src/app/server.ts'
@@ -13,8 +15,8 @@ type Headers = Record<string, string | undefined>
 const servers: ManagementServer[] = []
 afterEach(async () => { await Promise.all(servers.splice(0).map(server => server.close())) })
 /** Start the management server on a free loopback port and return a request helper that includes default panel headers. */
-async function serve(runtime: Partial<Record<keyof HttpHost, unknown>>) {
-  const server = new ManagementServer({ ready: Promise.resolve(), ...runtime } as unknown as HttpHost, { panelDir: tmpdir() })
+async function serve(runtime: Partial<Record<keyof HttpHost, unknown>>, options: { configFile?: string } = {}) {
+  const server = new ManagementServer({ ready: Promise.resolve(), ...runtime } as unknown as HttpHost, { panelDir: tmpdir(), ...options })
   servers.push(server); await server.listen()
   return (method: string, path: string, body?: unknown, headers: Headers = {}) => new Promise<{ status: number; body: Record<string, unknown> }>(
     (resolve, reject) => {
@@ -98,4 +100,54 @@ it('answers a prompt save that lost a race with 409, and a settings body over 12
   expect(await call('PUT', 'settings/executor', { value, revision: 0 })).toEqual({ status: 400,
     body: { error: `Request exceeds ${128 * 1024} bytes` } })
   expect(saves).toEqual([])
+})
+
+it('serves a Session transcript through the host, with the key as the panel sent it', async () => {
+  const asked: string[] = []
+  const entries = [{ type: 'user', message: { content: 'hi' } }]
+  const call = await serve({ transcript: async (key: string) => { asked.push(key); return key === 'worker-t1' ? entries : [] } })
+  expect(await call('GET', `sessions/${encodeURIComponent('worker-t1')}/transcript`)).toEqual({ status: 200, body: { key: 'worker-t1', entries } })
+  expect(await call('GET', 'sessions/unknown/transcript')).toEqual({ status: 200, body: { key: 'unknown', entries: [] } })
+  expect(asked).toEqual(['worker-t1', 'unknown'])
+})
+
+it('reads and writes the machine limits of the configuration file atomically, mode 0600, keeping its other keys', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'deployment-'))
+  const file = join(dir, 'config.json')
+  try {
+    writeFileSync(file, JSON.stringify({ port: 4400, limits: { promptMaxChars: 5000 } }), { mode: 0o644 })
+    const call = await serve({}, { configFile: file })
+    const first = await call('GET', 'deployment')
+    expect(first).toMatchObject({ status: 200, body: { writable: true, limits: { promptMaxChars: 5000 } } })
+    const revision = first.body.revision as number
+    expect(typeof revision).toBe('number')
+    expect(await call('PUT', 'deployment', { revision, limits: { promptMaxChars: null, admissionContextMaxPages: 7 } }))
+      .toEqual({ status: 200, body: { saved: true, restarting: false } })
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ port: 4400, limits: { admissionContextMaxPages: 7 } })
+    expect(statSync(file).mode & 0o777).toBe(0o600)
+    expect(readdirSync(dir)).toEqual(['config.json'])
+    // The same revision again is stale: the file changed, so nothing is written.
+    expect(await call('PUT', 'deployment', { revision, limits: { admissionContextMaxPages: 9 } })).toEqual({ status: 200, body: { saved: false, restarting: false } })
+    expect(JSON.parse(readFileSync(file, 'utf8')).limits).toEqual({ admissionContextMaxPages: 7 })
+    // A value the configuration would reject, and a key that is not a machine limit, are 400 and leave the file alone.
+    const current = ((await call('GET', 'deployment')).body.revision as number)
+    expect(await call('PUT', 'deployment', { revision: current, limits: { admissionContextTimeoutMs: 999_999 } })).toMatchObject({ status: 400 })
+    expect(await call('PUT', 'deployment', { revision: current, limits: { port: 1 } })).toMatchObject({ status: 400 })
+    expect(JSON.parse(readFileSync(file, 'utf8')).limits).toEqual({ admissionContextMaxPages: 7 })
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+it('creates the configuration file on the first save, and reports read-only when the server has no file', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'deployment-'))
+  const file = join(dir, 'config.json')
+  try {
+    const call = await serve({}, { configFile: file })
+    const first = await call('GET', 'deployment')
+    expect(first.body).toMatchObject({ writable: true, limits: {} })
+    expect(await call('PUT', 'deployment', { revision: first.body.revision, limits: { promptMaxChars: 2000 } })).toMatchObject({ body: { saved: true } })
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ limits: { promptMaxChars: 2000 } })
+    const readOnly = await serve({})
+    expect(await readOnly('GET', 'deployment')).toMatchObject({ status: 200, body: { writable: false, limits: {} } })
+    expect(await readOnly('PUT', 'deployment', { revision: 0, limits: { promptMaxChars: 2000 } })).toEqual({ status: 200, body: { saved: false, restarting: false } })
+  } finally { rmSync(dir, { recursive: true, force: true }) }
 })

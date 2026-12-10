@@ -25,6 +25,8 @@ export interface ManagementServerOptions {
   panelDir: string
   /** Port to listen on; 0 picks a free one. */
   port?: number
+  /** The configuration file the Deployment page may edit; without it the page is read-only. */
+  configFile?: string
 }
 /**
  * Serves `/orchestrator/api/*` and the panel's static files on 127.0.0.1 only.
@@ -37,7 +39,7 @@ export class ManagementServer {
   #handle: (req: IncomingMessage, res: ServerResponse, port: number) => Promise<void>
   constructor(runtime: HttpHost, options: ManagementServerOptions) {
     this.#panelDir = options.panelDir; this.#port = options.port ?? 0
-    this.#handle = apiHandler(runtime)
+    this.#handle = apiHandler(runtime, { configFile: options.configFile })
     this.#server = createServer((req, res) => { void this.#dispatch(req, res).catch(error => {
       if (!res.headersSent) reject(res, 500, error instanceof Error ? error.message : String(error)); else res.end()
     }) })

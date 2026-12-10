@@ -32,12 +32,12 @@ function backendOf(config: SuperagentConfig): ClaudeBackend {
   return config.backend === 'cli' ? new CliBackend({ stateDir: config.stateDir, command: [config.claudePath] }) : new SdkBackend()
 }
 
-async function boot(config: Volatile<SuperagentConfig>, backend: ClaudeBackend, restart: () => void): Promise<Running> {
+async function boot(config: Volatile<SuperagentConfig>, configFile: string, backend: ClaudeBackend, restart: () => void): Promise<Running> {
   const current = config.get()
   const runtime = new Runtime({ backend, subprocess: new LocalSubprocess(), machine: machineOf(config), models: () => config.get().models,
     restart, logger: console, ...current.backend === 'cli' ? { claude: [current.claudePath] } : {} })
   const stopSources = [registerGithub(runtime), ...current.sources.feishu.enabled ? [registerFeishu(runtime)] : []]
-  const server = new ManagementServer(runtime.httpHost(), { panelDir: fileURLToPath(new URL('./panel/', import.meta.url)), port: current.port })
+  const server = new ManagementServer(runtime.httpHost(), { panelDir: fileURLToPath(new URL('./panel/', import.meta.url)), port: current.port, configFile })
   try { await server.listen() } catch (error) {
     await Promise.allSettled([...stopSources.map(stop => stop()), runtime.stop()])
     throw error
@@ -58,7 +58,8 @@ async function halt({ runtime, server, stopSources }: Running): Promise<void> {
 export async function main(argv: readonly string[] = process.argv.slice(2)): Promise<number> {
   const { values } = parseArgs({ args: [...argv], options: { config: { type: 'string' }, help: { type: 'boolean', short: 'h' } } })
   if (values.help) { process.stdout.write(USAGE); return 0 }
-  const config = watchConfig(values.config ?? configPath(), error => { console.warn(`claude-superagent keeps its last good configuration: ${error.message}`) })
+  const configFile = values.config ?? configPath()
+  const config = watchConfig(configFile, error => { console.warn(`claude-superagent keeps its last good configuration: ${error.message}`) })
   mkdirSync(config.get().stateDir, { recursive: true, mode: 0o700 })
   const backend = backendOf(config.get())
   // Restarts and the final stop run one after another, so a stop never races a Runtime that is still starting.
@@ -69,7 +70,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
     chain = chain.then(async () => {
       if (stopping || !running) return
       await halt(running)
-      running = await boot(config, backend, restart)
+      running = await boot(config, configFile, backend, restart)
     }).catch((error: unknown) => { console.error(`claude-superagent restart failed: ${String(error)}`) })
   }
   // Listen before booting, so a signal that arrives while the Runtime starts still stops it cleanly; a second one ends the process at once.
@@ -81,7 +82,7 @@ export async function main(argv: readonly string[] = process.argv.slice(2)): Pro
   }
   process.on('SIGTERM', onSignal); process.on('SIGINT', onSignal)
   try {
-    running = await boot(config, backend, restart)
+    running = await boot(config, configFile, backend, restart)
     const signal = await signalled
     stopping = true
     console.info(`claude-superagent: ${signal}, stopping`)

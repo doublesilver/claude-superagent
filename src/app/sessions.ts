@@ -7,6 +7,7 @@ import { key, liveTicket, type Ticket } from '../core/index.ts'
 import { mandateInstructions, ticketOfSession } from '../executor/dsh.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { KV } from '../kv.ts'
+import { policyVersion } from '../policy.ts'
 import { SessionDelivery, promptedUuid } from './delivery.ts'
 import type { Effects } from './effects.ts'
 import type { Variable } from './execution-environment.ts'
@@ -44,7 +45,7 @@ export interface SessionsHost {
 }
 
 /** What `ensure` was last called with for a session, kept so a session that ended or went stale can start again. */
-interface Known { cwd: string; title: string; role: 'orchestrator' | 'worker'; revision: number }
+interface Known { cwd: string; title: string; role: 'orchestrator' | 'worker'; revision: number; policy: string }
 
 /**
  * Creates and binds orchestrator and worker Claude sessions on a `ClaudeBackend`: role model and effort, the system prompt of the
@@ -53,7 +54,7 @@ interface Known { cwd: string; title: string; role: 'orchestrator' | 'worker'; r
  * deduplicated messages via `SessionDelivery`, and process ordered `relay` and `notice` effects.
  * Feeds backend events into `RetryHealth` to report model API retries on the `models` `HealthEntry`, and durably records which
  * prompt revisions each session has started under in `Store` (`KV.sessions.prompts`) to authorize prompt version reads.
- * A prompt revision binds when a process starts: a saved prompt reaches an idle session when its next message restarts it,
+ * A prompt revision (and, for the main Session, the Policy version) binds when a process starts: a saved prompt or Policy reaches an idle session when its next message restarts it,
  * while a running turn keeps the revision it started with.
  */
 export class Sessions {
@@ -89,7 +90,8 @@ export class Sessions {
     const live = this.host.backend.get(id)
     if (live && live.status() !== 'closed') {
       const known = this.known.get(id)
-      this.known.set(id, { cwd, title, role, revision: known?.revision ?? this.host.prompts.current().revision })
+      this.known.set(id, { cwd, title, role, revision: known?.revision ?? this.host.prompts.current().revision,
+        policy: known?.policy ?? policyVersion(this.host.store.settings()) })
       return live
     }
     let start = this.starting.get(id)
@@ -106,6 +108,7 @@ export class Sessions {
     if (role === 'worker' && !ticket) throw new Error(`No ticket for worker session ${id}`)
     const selection = resolveRoleModel(role === 'orchestrator' ? settings.eval.model : settings.executor.model, this.host.models()[role])
     const version = prompts.current()
+    const policy = policyVersion(settings)
     const skillsDir = this.writeSkills(version)
     this.bind(id, version.revision)
     const profile = role === 'worker' ? withBlockedCommands(profileFor(role), settings.executor.blockedCommands) : profileFor(role)
@@ -113,7 +116,7 @@ export class Sessions {
       systemPrompt: { mode: roleOptions(role).systemPromptMode, text: this.systemPrompt(version, role, ticket), revision: version.revision },
       skillsDir, env: { ...this.host.env(role, ticket), ...profileEnv(profile) }, profile }
     const handle = await backend.open(spec, this.host.tools(id, ticket).map(tool => this.hostTool(tool, ticket?.id)), this.host.lifetime)
-    this.known.set(id, { cwd, title, role, revision: version.revision })
+    this.known.set(id, { cwd, title, role, revision: version.revision, policy })
     return handle
   }
   /** Returns whether `sessionId` already holds the message delivered under `requestId`. */
@@ -122,8 +125,8 @@ export class Sessions {
   }
   /**
    * Deliver a message once per request id: to the next turn, the current one, or `inject`ed with its label without waking the
-   * model. A session that ended is started again; an idle one that started under an older prompt revision restarts first, so
-   * the message meets the current prompt.
+   * model. A session that ended is started again; an idle one that started under an older prompt revision, or (the main Session)
+   * under another Policy version, restarts first, so the message meets the current prompt.
    */
   async prompt(sessionId: string, requestId: string, text: string, mode: 'queue' | 'steer' | { inject: string }, authorize?: () => void,
     accepted?: () => void): Promise<void> {
@@ -136,9 +139,11 @@ export class Sessions {
     let handle = this.host.backend.get(id)
     if (handle?.status() === 'closed') handle = undefined
     const known = this.known.get(id)
-    // Idle and with nothing running in the background, so the restart loses no work.
-    if (handle && known && !injecting && handle.status() === 'idle' && handle.runningTasks().length === 0
-      && known.revision !== this.host.prompts.current().revision) {
+    // Idle and with nothing running in the background, so the restart loses no work. The main Session's system prompt carries the
+    // Policy section, and a process keeps the prompt it started with, so a changed Policy needs a restart as a new revision does.
+    const stale = known && (known.revision !== this.host.prompts.current().revision
+      || known.role === 'orchestrator' && known.policy !== policyVersion(this.host.store.settings()))
+    if (handle && stale && !injecting && handle.status() === 'idle' && handle.runningTasks().length === 0) {
       await handle.close({ graceMs: RESTART_GRACE_MS })
       handle = undefined
     }

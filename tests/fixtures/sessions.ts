@@ -2,7 +2,7 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { vi } from 'vitest'
+import { vi, type Mock, type MockInstance } from 'vitest'
 import { FakeBackend } from '../../src/backend/fake.ts'
 import type { Ticket } from '../../src/core/index.ts'
 import { defaultPrompts, type PromptVersion } from '../../src/app/prompts.ts'
@@ -25,13 +25,14 @@ export function sessionsFixture(directory = mkdtempSync(join(tmpdir(), 'sessions
   const versions = new Map([[1, current]])
   const prompts: SessionsHost['prompts'] = { current: () => current, version: revision => versions.get(revision)!,
     compose: (config, role) => `composed ${role} for revision ${current.revision}`, skills: config => [['github', 'GitHub skill body'], ...Object.keys(config.skills).map((name): [string, string] => [name, config.skills[name]!])] }
-  const effects = { enqueue: vi.fn(), handle: vi.fn(), idle: vi.fn(async () => {}), pending: vi.fn(() => false) }
-  const health = { get: vi.fn(), set: vi.fn(), release: vi.fn() }
+  type AnyFn = Mock<(...args: any[]) => any>
+  const effects: { enqueue: AnyFn, handle: AnyFn, idle: Mock<() => Promise<void>>, pending: Mock<() => boolean> } = { enqueue: vi.fn(), handle: vi.fn(), idle: vi.fn(async () => {}), pending: vi.fn(() => false) }
+  const health: { get: AnyFn, set: AnyFn, release: AnyFn } = { get: vi.fn(), set: vi.fn(), release: vi.fn() }
   const lifetime = new AbortController()
   const host: SessionsHost = { backend, store, prompts, effects, health, masterId: MASTER, lifetime: lifetime.signal, stateDir: directory,
     closing: () => false, models: () => ({ orchestrator: 'opus', worker: 'sonnet' }), env: () => ({ PATH: '/usr/bin' }), environment: () => [],
     tools: () => [] }
-  const open = vi.spyOn(backend, 'open')
+  const open: MockInstance<FakeBackend['open']> = vi.spyOn(backend, 'open')
   const make = (overrides: Partial<SessionsHost> = {}) => new Sessions({ ...host, ...overrides })
   /** Saves a new prompt revision, as the prompts editor does. */
   const savePrompt = (): PromptVersion => {

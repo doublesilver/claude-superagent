@@ -47,6 +47,6 @@ it('refuses static paths that leave the panel directory', async () => {
     expect(status, path).toBe(404); expect(text, path).not.toContain('secret')
   }
 })
-it('answers the not-yet-wired routes with 501', async () => {
-  expect(await get('/orchestrator/api/deployment', panelHeaders())).toMatchObject({ status: 501 })
+it('answers no route with 501 any more', async () => {
+  expect((await get('/orchestrator/api/deployment', panelHeaders())).status).not.toBe(501)
 })

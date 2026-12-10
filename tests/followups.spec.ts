@@ -1,8 +1,8 @@
 /** Follow-up routing: human messages on subscribed threads go directly to the ticket worker and notify the main session without starting an Eval. */
 import { afterEach, expect, it, vi } from 'vitest'
-import { CHAT, feishu, startRuntime, type Host } from './fixtures/host.ts'
+import { CHAT, feishu, startRuntime, type HeldBackend, type Host } from './fixtures/runtime.ts'
 import { repliedTo } from '../src/app/links.ts'
-import { inputMessage } from '../src/executor/dsh.ts'
+import { inputMessage } from '../src/executor/claude.ts'
 
 let h: Host | undefined
 afterEach(async () => { await h?.stop(); h = undefined })
@@ -88,29 +88,19 @@ it('leaves a delivered follow-up to its ticket\'s worker: the main Session may s
   expect(h.runtime.store.tickets.get(ticket.id)!.ended).toMatchObject({ by: 'human', outcome: 'stopped' })
 })
 
-/**
- * Count main-session model turns triggered by steers: each steer while idle starts a new turn,
- * whereas all steers arriving while running batch into the next step.
- */
-function modelCalls(host: Host) {
-  const master = host.agents.get(host.runtime.masterId)!
-  const seen: string[] = []
-  const steer = master.steer.getMockImplementation() as (message: unknown) => void
-  master.steer.mockImplementation((message: unknown) => { seen.push(master.status); steer(message) })
-  return () => seen.filter(status => status === 'idle').length + (seen.includes('running') ? 1 : 0)
-}
-
-it('costs the main Session one model call for a burst of follow-ups while it works, and two while it idles', async () => {
+it('costs the main Session at most one model turn for a burst of follow-ups, none while a turn is open, and one when it idles', async () => {
   for (const busy of [true, false]) {
     h = await startRuntime()
     await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
-    const master = h.agents.get(h.runtime.masterId)!
-    master.status = busy ? 'running' : 'idle'
+    // The candidate left the main Session's turn open; ending it makes the Session idle.
+    if (!busy) await h.endTurn(h.runtime.masterId)
+    expect((h.backend as HeldBackend).holding(h.runtime.masterId)).toBe(busy)
     h.deliveries.mockClear()
-    const calls = modelCalls(h)
+    const turns = () => h!.backend.events.filter(event => event.type === 'turn-started' && event.key === h!.runtime.masterId).length
+    const before = turns()
     for (const id of ['2', '3', '4', '5', '6']) h.runtime.receive(followup(id, `第 ${id} 条补充`, { sender_id: 'ou_guest' }))
     await h.runtime.idle()
-    expect([notices(h).length, h.candidates().length, calls()]).toEqual([5, 0, busy ? 1 : 2])
+    expect([notices(h).length, h.candidates().length, turns() - before]).toEqual([5, 0, busy ? 0 : 1])
     await h.stop(); h = undefined
   }
 })
@@ -119,7 +109,7 @@ it('keeps a follow-up\'s notice in the effect queue until the main Session takes
   h = await startRuntime()
   await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
   h.deliveries.mockClear()
-  h.agents.get(h.runtime.masterId)!.steer.mockImplementationOnce(() => { throw new Error('session gone') })
+  h.failSends(h.runtime.masterId, 'steer', new Error('session gone'), 1)
   const message = followup('2', '补充一点')
   h.runtime.receive(message)
   await h.runtime.idle()
@@ -142,8 +132,7 @@ it('relays a message a worker handed back as a candidate with the worker\'s reas
     .toEqual({ trigger_id: message.id, queued: true })
   await h.runtime.pump(); await h.runtime.idle()
   // The candidate tells the main Session; no requeue notice comes before it.
-  const injected = h.agents.get(h.runtime.masterId)!.inject.mock.calls.map(([notice]) => JSON.stringify(notice))
-  expect(injected.filter(notice => notice.includes('trigger_requeued'))).toEqual([])
+  expect(h.injected(h.runtime.masterId).filter(notice => notice.text.includes('trigger_requeued'))).toEqual([])
   expect(h.relays(h.runtime.masterId).find(item => item.kind === 'candidate'
     && item.trigger_id === message.id)).toMatchObject({ strength: 'explicit',
     handed_back: [{ trigger_id: message.id, ticket_id: ticket.id, reason: 'It asks for an export button.' }] })
@@ -157,14 +146,12 @@ it('relays a message a worker handed back as a candidate with the worker\'s reas
 it('lets a worker follow a related thread for context, which the main Session hears of without waking, and notes a ticket', async () => {
   h = await startRuntime()
   const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
-  const master = h.agents.get(h.runtime.masterId)!
-  master.inject.mockClear(); h.deliveries.mockClear()
+  h.deliveries.mockClear()
   expect(await h.runTool(sessionId, 'orchestrator_thread_follow', { thread: 'github:7',
     reason: 'The issue it fixes.' })).toEqual({ followed: true, thread: 'github:7' })
   await h.runtime.idle()
   expect(h.runtime.store.threads.get('github:7')).toMatchObject({ subscriptions: [ticket.id], context: [ticket.id] })
-  const text = (message: unknown) => (message as { content: { text: string }[] }).content[0]!.text
-  const injected = master.inject.mock.calls.map(([message]) => JSON.parse(text(message)) as Record<string, unknown>)
+  const injected = h.injected(h.runtime.masterId).map(notice => JSON.parse(notice.text) as Record<string, unknown>)
   expect(injected).toEqual([expect.objectContaining({ thread_followed: { ticket_id: ticket.id, thread: 'github:7',
     reason: 'The issue it fixes.' } })])
   expect(h.relays(h.runtime.masterId)).toEqual([])
