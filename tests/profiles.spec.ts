@@ -161,6 +161,11 @@ describe('isolation settings', () => {
     }
     expect(JSON.stringify(router)).not.toContain('relative/ignored')
   })
+  it('lets a worker\'s sandbox reach trustd so gh can verify TLS, and keeps the orchestrator\'s closed (docs/evidence/e2e-github.md)', () => {
+    // Without it every sandboxed `gh` call fails with `x509: OSStatus -26276` while git still pushes (measured on 2.1.341).
+    expect((isolationSettings(BASE) as any).sandbox.enableWeakerNetworkIsolation).toBe(true)
+    expect((isolationSettings({ ...BASE, cwd: '/srv/state/router-cwd', role: 'orchestrator' }) as any).sandbox).not.toHaveProperty('enableWeakerNetworkIsolation')
+  })
   it('allows the GitHub, package registry and Feishu/Lark hosts by default, or the configured list, and never loopback (H3, H4)', () => {
     expect((isolationSettings(BASE) as any).sandbox.network.allowedDomains).toEqual([...DEFAULT_ALLOWED_DOMAINS])
     expect(DEFAULT_ALLOWED_DOMAINS).toEqual(expect.arrayContaining(['github.com', 'api.github.com', '*.githubusercontent.com', 'registry.npmjs.org', 'registry.yarnpkg.com',

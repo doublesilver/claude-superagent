@@ -192,6 +192,10 @@ export function isolationSettings(options: IsolationOptions): Record<string, unk
     ...options.hookCommand ? { hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: options.hookCommand }] }] } } : {},
     sandbox: {
       enabled: true, failIfUnavailable: true, allowUnsandboxedCommands: false,
+      // A worker's `gh` (Go) verifies TLS through macOS trustd, which the sandbox closes by default: every call then fails with
+      // `x509: OSStatus -26276` while git, which reads its own CA bundle, still pushes (measured on 2.1.341, docs/evidence/e2e-github.md).
+      // The setting opens only that service; the orchestrator runs no CLI, so its sandbox stays without it.
+      ...router ? {} : { enableWeakerNetworkIsolation: true },
       // sandboxing "denyRead/allowRead": where read rules overlap the narrower path applies, so the whole area is denied and the
       // session's own directory and the shared entries re-opened; that also covers worktrees created after this session started.
       filesystem: { denyRead: [...new Set([...areas, ...denyRead])], allowRead: [cwd, ...readable], denyWrite,
