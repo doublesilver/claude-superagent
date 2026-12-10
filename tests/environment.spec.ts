@@ -96,6 +96,34 @@ describe('agent git configuration', () => {
   })
 })
 
+describe('replace objects and grafts (R3-1)', () => {
+  it('makes every agent and prepare git ignore replace refs and info/grafts, without the graft deprecation hint', async () => {
+    expect(agentVariables(dir)).toMatchObject({ GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '/dev/null/grafts' })
+    const plain = { PATH: process.env.PATH, HOME: dir, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' }
+    const git = async (env: Record<string, string | undefined>, ...args: string[]): Promise<{ stdout: string; stderr: string }> =>
+      exec('git', ['-C', join(dir, 'repo'), '-c', 'user.name=a', '-c', 'user.email=a@example.com', ...args], { env: workerEnv(env) })
+    await exec('git', ['init', '-q', '-b', 'main', join(dir, 'repo')], { env: workerEnv(plain) })
+    for (const message of ['parent', 'base']) await git(plain, 'commit', '-q', '--allow-empty', '-m', message)
+    const base = (await git(plain, 'rev-parse', 'HEAD')).stdout.trim()
+    const forged = (await git(plain, 'commit-tree', '4b825dc642cb6eb9a060e54bf8d69288fbee4904', '-m', 'forged')).stdout.trim()
+    await git(plain, 'replace', base, forged)
+    writeFileSync(join(dir, 'repo', '.git', 'info', 'grafts'), `${base}\n`)
+    // Without the variables both attacks rewrite what a later checkout sees: the forged message, and a history cut to one commit.
+    expect((await git(plain, 'log', '--format=%s', 'main')).stdout.trim()).toBe('forged')
+    const agent = { ...plain, ...agentVariables(dir), GIT_CONFIG_GLOBAL: '/dev/null' }
+    const seen = await git(agent, 'log', '--format=%s', 'main')
+    expect(seen.stdout.trim().split('\n')).toEqual(['base', 'parent'])
+    expect(seen.stderr).toBe('')
+  })
+  it('keeps the sandbox probe\'s worker git variables (scripts/sandbox-probe/settings.mjs) in step with agentVariables', async () => {
+    const script = join(import.meta.dirname, '..', 'scripts', 'sandbox-probe', 'settings.mjs')
+    const { stdout } = await exec(process.execPath, [script, dir, join(dir, 'work', 't1'), 'worker-t1', join(dir, 'claude')])
+    const probe = (JSON.parse(stdout) as { env: Record<string, string> }).env
+    const git = Object.entries(agentVariables(dir)).filter((entry): entry is [string, string] => entry[0].startsWith('GIT_') && entry[1] !== undefined)
+    expect(Object.fromEntries(Object.entries(probe).filter(([name]) => name.startsWith('GIT_')))).toEqual(Object.fromEntries(git))
+  })
+})
+
 it('fails instead of asking the operator\'s askpass helpers when the agent\'s credential helper has no answer', async () => {
   const log = join(dir, 'asked')
   const askpass = program(join(dir, 'askpass'), `echo asked >> ${log}; echo operator-secret`)

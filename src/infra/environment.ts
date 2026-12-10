@@ -54,8 +54,15 @@ export function agentVariables(stateDir: string): Record<string, string | undefi
     GIT_ASKPASS: '', SSH_ASKPASS: undefined, GIT_TERMINAL_PROMPT: '0',
     // Clear operator commit identity variables; prompts specify commit identity and operator env vars would override what a worker sets.
     GIT_AUTHOR_NAME: undefined, GIT_COMMITTER_NAME: undefined, GIT_AUTHOR_EMAIL: undefined, GIT_COMMITTER_EMAIL: undefined,
+    ...NO_REPLACED_HISTORY,
   }
 }
+/**
+ * Makes git ignore `refs/replace/*` and `info/grafts`, through which a checkout's writable `.git` could show another commit as a
+ * Ticket's base (docs/evidence/w5-sandbox-writes.md, R3-1). The graft file names a path that can never exist: `/dev/null` itself
+ * counts as an existing graft file and makes git print its deprecation hint on every command (measured on git 2.54).
+ */
+export const NO_REPLACED_HISTORY: Readonly<Record<string, string>> = { GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '/dev/null/grafts' }
 
 /** True when a regular file starts with the claude-superagent marker in its first two lines; a symbolic link, directory, or other non-regular file never counts as written by claude-superagent. */
 async function written(file: string): Promise<boolean> {

@@ -54,6 +54,8 @@ export class StreamTranslator {
   get totalCost(): number | null { return this.lastTotalCost }
   /** True while a turn is open (between `turn-started` and `turn-ended`). */
   get turnOpen(): boolean { return this.inTurn }
+  /** Set by the session when the host asks the running turn to end; the next result carries it and clears it. */
+  interruptRequested = false
   /** Translates one frame; unknown frames yield nothing. */
   translate(frame: Frame): Signal[] {
     switch (frame.type) {
@@ -159,9 +161,11 @@ export class StreamTranslator {
     const text = str(frame.result)
     const subtype = str(frame.subtype) ?? 'unknown'
     const status = num(frame.api_error_status)
-    const error = isError || subtype.startsWith('error_') ? toBackendError({ kind: 'result', subtype, isError, message: errors.join('\n'),
+    const interrupted = this.interruptRequested
+    this.interruptRequested = false
+    const error = isError || subtype.startsWith('error_') ? toBackendError({ kind: 'result', subtype, isError, message: errors.join('\n'), hostInterrupted: interrupted,
       ...this.assistantError ? { assistantError: this.assistantError } : {}, ...status !== undefined ? { status } : {} }, errors.join('\n') || subtype) : undefined
-    const result: TurnResult = { subtype, isError, ...text ? { text } : {}, ...errors.length ? { errors } : {}, ...error ? { error } : {},
+    const result: TurnResult = { subtype, isError, ...text ? { text } : {}, ...errors.length ? { errors } : {}, ...error ? { error } : {}, ...interrupted ? { interrupted } : {},
       ...this.assistantError ? { assistantError: this.assistantError } : {}, ...status !== undefined ? { status } : {},
       costUsd: Math.max(0, total - (this.lastTotalCost ?? total)), modelUsage: frame.modelUsage ?? {}, numTurns: num(frame.num_turns) ?? 0, consumed: this.consumed,
       permissionDenials: Array.isArray(frame.permission_denials) ? frame.permission_denials.length : 0 }

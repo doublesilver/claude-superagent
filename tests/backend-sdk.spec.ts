@@ -10,7 +10,7 @@ import { bashHook, SdkBackend } from '../src/backend/sdk.ts'
 import type { QueryFn, SdkQuery } from '../src/backend/sdk.ts'
 import type { TurnScript } from '../src/backend/fake.ts'
 import { messageUuid, sessionUuid } from '../src/backend/ids.ts'
-import { ROUTER_PROFILE, WORKER_PROFILE, cacheEnv, profileEnv, sessionCacheDir, withBlockedCommands } from '../src/backend/profiles.ts'
+import { ROUTER_PROFILE, WORKER_PROFILE, cacheEnv, profileEnv, sessionCacheDir, sessionTmpDir, withBlockedCommands } from '../src/backend/profiles.ts'
 import type { HostTool } from '../src/backend/types.ts'
 import { describeBackendContract, specFor } from './fixtures/backend-contract.ts'
 
@@ -236,7 +236,8 @@ describe('SdkBackend options', () => {
     try {
       const { options } = await open(new FakeSdk(), { ...specFor(KEY), env: { PATH: '/bin', HOME: '/home/agent' } })
       // NEW-2: npm, pip and Yarn caches go to the session's own writable cache directory.
-      expect(options.env).toEqual({ PATH: '/bin', HOME: '/home/agent', ...profileEnv(WORKER_PROFILE), ...cacheEnv(sessionCacheDir(KEY)) })
+      expect(options.env).toEqual({ PATH: '/bin', HOME: '/home/agent', ...profileEnv(WORKER_PROFILE), ...cacheEnv(sessionCacheDir(KEY)),
+        CLAUDE_CODE_TMPDIR: sessionTmpDir(KEY, '') })
       expect(options.env).not.toHaveProperty('SUPERAGENT_SDK_SPEC_PROBE')
       expect(options.env).not.toHaveProperty('ANTHROPIC_API_KEY')
     } finally { delete process.env.SUPERAGENT_SDK_SPEC_PROBE }

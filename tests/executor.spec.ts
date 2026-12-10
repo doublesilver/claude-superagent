@@ -208,6 +208,37 @@ it('stops also the shell job a worker left to a person once the Assignment ends'
   expect(handle.runningTasks()).toEqual([])
 })
 
+it('R3-3: discards a Session\'s directories once its Ticket ended for good and its process is gone, never on a retry or an idle close of a live one', async () => {
+  const h = setup()
+  const ticket = h.add(ticketOf('t1'))
+  const handle = await h.turn('t1', { text: 'done' })
+  await flush()
+  const first = ticket.assignments[0]!
+  first.state = 'ended'
+  h.executor.stop(ticket, first, 'retried')
+  await flush()
+  // An idle close of a live Ticket's Session keeps them for its next turn.
+  await handle.close({ graceMs: 0 })
+  await flush()
+  expect(h.backend.discarded).toEqual([])
+  // The Ticket ends while its Session is open: the Session stays for a resume, and its directories go when its process ends.
+  const open = await h.turn('t1', { text: 'again' })
+  await flush()
+  ticket.ended = { at: AT, by: 'executor', outcome: 'completed' } as Ticket['ended']
+  h.executor.stop(ticket, first, 'completed')
+  await flush()
+  expect(open.status()).toBe('idle')
+  expect(h.backend.discarded).toEqual([])
+  await open.close({ graceMs: 0 })
+  await flush()
+  expect(h.backend.discarded).toEqual(['worker-t1'])
+  // A Ticket that ends with no process left loses them at once.
+  const other = h.add(ticketOf('t2', { ended: { at: AT, by: 'executor', outcome: 'stopped' } as Ticket['ended'] }))
+  h.executor.stop(other, other.assignments[0]!, 'stopped')
+  await flush()
+  expect(h.backend.discarded).toEqual(['worker-t1', 'worker-t2'])
+})
+
 it('records the Inputs a turn took into its history from the consumed event', async () => {
   const h = setup()
   const input: TicketInput = { id: 'in1', kind: 'trigger', triggerId: 'tr2', at: AT }
@@ -270,6 +301,21 @@ it('fails the Ticket at once for a permanent error', async () => {
   await flush()
   expect(h.engine.report).toHaveBeenCalledWith('t1', { state: 'failed', summary: 'too many turns' })
   expect(h.prompts.filter(prompt => prompt.request.startsWith('retry:'))).toEqual([])
+})
+
+it('E-1: retries an error_during_execution turn the host did not interrupt, and fails at once one it did', async () => {
+  const h = setup()
+  h.add(ticketOf('t1'))
+  const cut = { text: 'x', result: { isError: true, subtype: 'error_during_execution', errors: ['[ede_diagnostic] result_type=user'] } }
+  await h.turn('t1', cut)
+  await flush(15_000)
+  expect(h.prompts.filter(prompt => prompt.request.startsWith('retry:')).map(prompt => prompt.request)).toEqual(['retry:a-t1:1'])
+  expect(h.engine.report).not.toHaveBeenCalled()
+  h.add(ticketOf('t2'))
+  await h.turn('t2', { text: 'x', result: { ...cut.result, interrupted: true } })
+  await flush()
+  expect(h.engine.report).toHaveBeenCalledWith('t2', { state: 'failed', summary: expect.stringContaining('ede_diagnostic') })
+  expect(h.prompts.filter(prompt => prompt.request.startsWith('retry:a-t2'))).toEqual([])
 })
 
 it('retries a launch that failed for a passing reason three times, then fails the Ticket', async () => {

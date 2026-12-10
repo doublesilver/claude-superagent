@@ -77,6 +77,8 @@ export interface TurnResult {
   assistantError?: string
   /** The HTTP status of the model API call that failed the turn (`api_error_status`). */
   status?: number
+  /** True when the host asked for this turn to end (`interrupt` or `close`) before its result came; absent otherwise. */
+  interrupted?: boolean
   costUsd: number
   modelUsage: unknown
   numTurns: number
@@ -134,5 +136,11 @@ export interface ClaudeBackend {
   transcript(sessionId: string, offset: number, limit: number): Promise<TranscriptEntry[]>
   models(): Promise<{ id: string; label: string }[]>
   on(listener: (event: BackendEvent) => void): () => void
+  /**
+   * The session's Ticket ended for good and its process is gone: removes its package manager cache and temporary directories, which
+   * an idle close keeps for the next open. Does nothing while the session is open or opening; an `open` waits for a discard in progress
+   * and creates the directories again.
+   */
+  discard(key: SessionKey): Promise<void>
   dispose(graceMs: number): Promise<void>
 }

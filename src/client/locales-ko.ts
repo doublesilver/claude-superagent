@@ -367,7 +367,7 @@ export const ko: Record<SuperagentKey, string> = {
   openThread: '{source}에서 열기',
   executionDirectoryHint: '각 Ticket은 이곳에 짧은 이름으로 된 자체 디렉터리를 갖고, Executor Session이 그곳에서 작업합니다. Ticket을 디렉터리로만 구분하며 보안 경계는 아닙니다.',
   prepareCommand: '준비 명령',
-  prepareCommandHint: '새 Ticket의 디렉터리가 만들어지기 전에 루트에서 sh로 한 번 실행되며, 실행 환경의 변수가 환경 변수로 전달됩니다. 예를 들어 git worktree로 저장소를 $SUPERAGENT_DIR에 체크아웃할 수 있습니다. 비워 두면 빈 디렉터리가 만들어집니다. 실패하면 명령의 출력과 함께 Ticket이 실패합니다.',
+  prepareCommandHint: '새 Ticket의 디렉터리가 만들어지기 전에 루트에서 sh로 한 번 실행되며, 실행 환경의 변수가 환경 변수로 전달됩니다. 예를 들어 git clone --shared로 로컬 저장소를 Ticket마다 $SUPERAGENT_DIR에 따로 복제할 수 있습니다(git worktree는 작업자가 공유 .git에 쓸 수 있어 쓰지 않습니다). 비워 두면 빈 디렉터리가 만들어집니다. 실패하면 명령의 출력과 함께 Ticket이 실패합니다.',
   prepareCommandEmpty: '비어 있음: 빈 디렉터리',
   blockedCommands: '차단 명령',
   blockedCommandsHint: 'Executor Session이 호출하면 실패하는 명령 이름입니다. 예를 들어 본인 계정으로 로그인된 CLI가 있습니다. 이름으로 호출한 경우만 실패하며 절대 경로는 그대로 실행되므로 보안 경계는 아닙니다. gh, git, lark-cli는 차단할 수 없습니다.',

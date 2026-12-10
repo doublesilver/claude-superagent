@@ -11,8 +11,9 @@ function trigger(id: string, overrides: Partial<Trigger> = {}): Trigger {
 interface Hooks {
   emit?: (event: { type: string; data: Record<string, unknown> }) => void
   prepareTicket?: EngineOptions['prepareTicket']
+  held?: EngineOptions['held']
 }
-function harness(policyOverrides: Partial<Policy> = {}, { emit, prepareTicket }: Hooks = {}) {
+function harness(policyOverrides: Partial<Policy> = {}, { emit, prepareTicket, held }: Hooks = {}) {
   const repo = new MemoryRepositories()
   const outbox: OutboundMessage[] = []
   const withdrawn: string[] = []
@@ -41,7 +42,7 @@ function harness(policyOverrides: Partial<Policy> = {}, { emit, prepareTicket }:
     withdraw: id => { withdrawn.push(id) },
   }
   const engine = new Engine({ repo, scope, policy: () => policy, assessor, executor, outbox: queued,
-    ...emit ? { emit } : {}, ...prepareTicket ? { prepareTicket } : {}, now: () => new Date(Date.UTC(2026, 8, 23, 0, 0, clock)).toISOString() })
+    ...emit ? { emit } : {}, ...prepareTicket ? { prepareTicket } : {}, ...held ? { held } : {}, now: () => new Date(Date.UTC(2026, 8, 23, 0, 0, clock)).toISOString() })
   /** Simulate the executor starting queued assignments (unless `launch` is false) and delivering pending ticket inputs. */
   function settle({ launch = true } = {}) {
     for (;;) {
@@ -181,6 +182,25 @@ describe('eval', () => {
     expect(h.repo.threads.get('chat:t1')).toMatchObject({ pending: [] })
     expect(h.repo.threads.get('chat:t1')).not.toHaveProperty('evaluating')
     expect(h.repo.threads.get('chat:t1')).not.toHaveProperty('expired')
+  })
+})
+describe('Eval deadlines during a usage limit hold', () => {
+  it('R3-7: keeps an Eval\'s deadline through a usage limit hold as through a pause, and moves it forward by the hold\'s length', () => {
+    let held = false
+    const h = harness({}, { held: () => held })
+    h.engine.receive(trigger('1')); h.pump()
+    h.engine.candidateDelivered(h.requests[0]!.evalId)
+    h.tick(30); held = true; h.pump()
+    // The assessor's Session cannot answer while the limit holds, so the Eval does not expire.
+    h.tick(600); h.pump()
+    expect(h.requests).toHaveLength(1)
+    expect(h.assessor.release).not.toHaveBeenCalled()
+    held = false; h.pump()
+    h.tick(29); h.pump()
+    expect(h.requests).toHaveLength(1)
+    h.tick(2); h.pump()
+    expect(h.assessor.release).toHaveBeenCalledWith(h.requests[0]!.evalId)
+    expect(h.requests).toHaveLength(2)
   })
 })
 describe('subscription fan-out', () => {

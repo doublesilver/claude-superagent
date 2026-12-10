@@ -40,11 +40,12 @@ export const INSTALL_DIR = dirname(dirname(fileURLToPath(import.meta.url)))
  * isolation: the configuration file is unreadable (it names `claudePath`) and, with the installation, unwritable.
  */
 function backendOf(config: SuperagentConfig, configFile: string): ClaudeBackend {
-  const { extraDenyPaths, allowedDomains } = config.isolation
-  const secretPaths = [configFile, ...extraDenyPaths], protectedPaths = [INSTALL_DIR, configFile]
-  if (config.backend === 'cli') return new CliBackend({ stateDir: config.stateDir, command: [config.claudePath], idleTtlMs: config.idleTtlMs, secretPaths, protectedPaths, allowedDomains })
+  const { extraDenyPaths, allowedDomains, agentSecretPaths } = config.isolation
+  const secretPaths = [configFile, ...extraDenyPaths], protectedPaths = [INSTALL_DIR, configFile], { attribution } = config
+  if (config.backend === 'cli') return new CliBackend({ stateDir: config.stateDir, command: [config.claudePath], idleTtlMs: config.idleTtlMs, secretPaths, protectedPaths,
+    allowedDomains, agentSecretPaths, attribution })
   return new SdkBackend({ isolation: { stateDir: config.stateDir, claudeConfigDir: process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), '.claude'),
-    denyRead: [...secretPaths, join(config.stateDir, 'run')], denyWrite: protectedPaths, allowedDomains } })
+    denyRead: [...secretPaths, join(config.stateDir, 'run')], denyWrite: protectedPaths, allowedDomains, agentSecretPaths, attribution } })
 }
 
 async function boot(config: Volatile<SuperagentConfig>, configFile: string, backend: ClaudeBackend, restart: () => void): Promise<Running> {

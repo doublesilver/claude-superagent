@@ -11,7 +11,7 @@ import { classify } from '../src/backend/errors.ts'
 import type { TurnScript } from '../src/backend/fake.ts'
 import { decideBash, hookOutput, parseHookArgs } from '../src/backend/hook-bash.ts'
 import { messageUuid, sessionUuid } from '../src/backend/ids.ts'
-import { NO_WAIT_MAX_TIMEOUT_MS, ROUTER_PROFILE, WORKER_PROFILE, sessionCacheDir } from '../src/backend/profiles.ts'
+import { NO_WAIT_MAX_TIMEOUT_MS, ROUTER_PROFILE, WORKER_PROFILE, cacheEnv, sessionCacheDir, sessionTmpDir } from '../src/backend/profiles.ts'
 import { parseFrame, StreamTranslator, type Frame, type Signal } from '../src/backend/stream-json.ts'
 import type { BackendEvent, OutboundMessage } from '../src/backend/types.ts'
 import { deferred, sleep, waitUntil } from './fixtures/async.ts'
@@ -30,7 +30,9 @@ function harnessFor(options: { spawnError?: boolean } & Pick<CliBackendOptions, 
   mkdirSync(work)
   mkdirSync(run, { recursive: true })
   // Exit code 127 stands for "the executable does not exist": the backend learns it from the child's `error` event, as with a real ENOENT.
-  const fakeSpawn = ((command: string, args: string[], spawnOptions: object) => {
+  const fakeSpawn = ((command: string, args: string[], spawnOptions: { env?: Record<string, string> }) => {
+    // The session's temporary root lies outside `dir` (`sessionTmpDir`), so it goes with it after the test.
+    if (spawnOptions.env?.CLAUDE_CODE_TMPDIR) dirs.push(spawnOptions.env.CLAUDE_CODE_TMPDIR)
     const child = spawn(command, args, { ...spawnOptions, cwd: work })
     if (options.spawnError !== false) child.once('exit', code => { if (code === 127) child.emit('error', Object.assign(new Error('spawn claude ENOENT'), { code: 'ENOENT' })) })
     return child
@@ -135,6 +137,12 @@ describe('CliBackend process setup', () => {
     // NEW-2: the package manager caches the env points at are the only writable place outside the working directory and temp.
     expect(settings.sandbox.filesystem.allowWrite).toEqual([sessionCacheDir(specFor().key)])
     expect(statSync(sessionCacheDir(specFor().key)).isDirectory()).toBe(true)
+    // R3-5: the sandbox gives the session's commands <CLAUDE_CODE_TMPDIR>/claude-<uid> as $TMPDIR instead of the shared /tmp/claude-<uid>.
+    const tmp = sessionTmpDir(specFor().key, join(h.dir, 'state'))
+    expect(invocation(h.run).env).toMatchObject({ CLAUDE_CODE_TMPDIR: tmp })
+    expect(statSync(tmp).mode & 0o777).toBe(0o700)
+    // E2E: the agent's account authors commits and PRs, so Claude Code adds no attribution by default.
+    expect(settings.attribution).toBe(false)
     const hook = settings.hooks.PreToolUse[0]
     expect(hook.matcher).toBe('Bash')
     expect(hook.hooks[0].command).toBe("'/opt/hook dir/node' hook-bash.js --cap-ms 5000")
@@ -175,7 +183,7 @@ describe('CliBackend process setup', () => {
       // the OS may add a few of its own (macOS adds __CF_USER_TEXT_ENCODING); nothing of this test process's environment may be in there
       expect(env).toMatchObject({ npm_config_cache: join(sessionCacheDir(specFor().key), 'npm') })
       expect(Object.keys(env).filter(name => !name.startsWith('__') && !['PATH', 'HOME', 'BASH_DEFAULT_TIMEOUT_MS', 'PWD', 'CLAUDE_CONFIG_DIR',
-        'npm_config_cache', 'PIP_CACHE_DIR', 'YARN_CACHE_FOLDER'].includes(name))).toEqual([])
+        'CLAUDE_CODE_TMPDIR', ...Object.keys(cacheEnv(sessionCacheDir(specFor().key)))].includes(name))).toEqual([])
     } finally { if (previous === undefined) delete process.env.ANTHROPIC_API_KEY; else process.env.ANTHROPIC_API_KEY = previous }
     for (const name of ['ANTHROPIC_API_KEY', 'GH_TOKEN', 'GITHUB_TOKEN']) {
       await expect(h.backend.open({ ...specFor(`worker-${name}`), env: { [name]: 'x' } }, [], new AbortController().signal)).rejects.toThrow(name)
@@ -215,12 +223,13 @@ describe('CliBackend failure signals', () => {
     const ended = failed.events.find(event => event.type === 'turn-ended')
     expect(ended).toMatchObject({ result: { isError: true, errors: ['overloaded', 'stopped'] } })
     expect(classify({ kind: 'result', subtype: 'success', isError: true, assistantError: 'overloaded' })?.class).toBe('transient')
-    expect(classify({ kind: 'result', subtype: 'error_during_execution', isError: true })?.class).toBe('permanent')
+    expect(classify({ kind: 'result', subtype: 'error_during_execution', isError: true, hostInterrupted: true })?.class).toBe('permanent')
     await h.cleanup()
   })
   it('rejects a start the process never answers, with the process error', async () => {
     const h = harnessFor()
     const backend = new CliBackend({ stateDir: join(h.dir, 'state'), command: ['/bin/sh', '-c', 'exit 3', 'claude'], claudeConfigDir: join(h.dir, 'config') })
+    dirs.push(sessionTmpDir('worker-x', join(h.dir, 'state')))
     await expect(backend.open({ ...specFor('worker-x'), cwd: h.dir }, [], new AbortController().signal)).rejects.toThrow('code 3')
     expect(backend.get('worker-x')).toBeUndefined()
     await backend.dispose(0)
@@ -366,6 +375,29 @@ describe('CliBackend idle TTL', () => {
     expect(events.at(-1)).not.toHaveProperty('error')
     await h.backend.open(specFor(), [], new AbortController().signal)
     expect(valueAfter(invocation(h.run).argv, '--resume')).toBe(sessionUuid(KEY))
+    await h.cleanup()
+  })
+  it('keeps the session\'s cache and temporary directories on an idle close, and removes them when the session is discarded (R3-3)', async () => {
+    const clock = fakeClock()
+    const h = harnessFor({ schedule: clock.schedule })
+    const cache = sessionCacheDir(KEY), tmp = sessionTmpDir(KEY, join(h.dir, 'state'))
+    const handle = await h.backend.open(specFor(), [], new AbortController().signal)
+    writeFileSync(join(cache, 'kept'), '')
+    clock.fire()
+    await waitUntil(() => handle.status() === 'closed' && h.backend.get(KEY) === undefined)
+    expect(existsSync(join(cache, 'kept'))).toBe(true)
+    expect(existsSync(tmp)).toBe(true)
+    const again = await h.backend.open(specFor(), [], new AbortController().signal)
+    // An open session keeps them; once its process is gone, a discard removes them.
+    await h.backend.discard(KEY)
+    expect(existsSync(join(cache, 'kept'))).toBe(true)
+    await again.close({ graceMs: 0 })
+    await h.backend.discard(KEY)
+    expect(existsSync(cache)).toBe(false)
+    expect(existsSync(tmp)).toBe(false)
+    // A session opened after the discard gets its directories again.
+    await h.backend.open(specFor(), [], new AbortController().signal)
+    expect(existsSync(cache) && existsSync(tmp)).toBe(true)
     await h.cleanup()
   })
   it('never closes a worker that runs a background task, and counts down again once the task ends', async () => {

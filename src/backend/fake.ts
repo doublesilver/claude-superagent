@@ -163,7 +163,7 @@ class FakeSession implements SessionHandle {
       this.owner.emit({ type: 'assistant-text', key, text: script.text })
     }
     for (const task of script.tasks ?? []) if (!task.afterTurn) this.endTask(task.id, interrupted ? 'stopped' : task.end ?? 'completed')
-    const result: TurnResult = { subtype: interrupted ? 'interrupted' : 'success', isError: false, ...script.text ? { text: script.text } : {},
+    const result: TurnResult = { subtype: interrupted ? 'interrupted' : 'success', isError: false, ...script.text ? { text: script.text } : {}, ...interrupted ? { interrupted } : {},
       costUsd: 0, modelUsage: {}, numTurns: 1, consumed, permissionDenials: 0, ...script.result }
     this.owner.emit({ type: 'turn-ended', key, result })
   }
@@ -220,6 +220,9 @@ export class FakeBackend implements ClaudeBackend {
     this.listeners.add(listener)
     return () => { this.listeners.delete(listener) }
   }
+  /** Keys whose directories `discard` removed, for assertions; the fake has no directories. */
+  readonly discarded: SessionKey[] = []
+  async discard(key: SessionKey): Promise<void> { if (!this.sessions.has(key)) this.discarded.push(key) }
   async dispose(graceMs: number): Promise<void> {
     for (const session of [...this.sessions.values()]) await session.close()
     void graceMs

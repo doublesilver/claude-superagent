@@ -9,7 +9,7 @@ import { classify } from '../backend/errors.ts'
 import type { BackendEvent, ClaudeBackend, SessionHandle } from '../backend/types.ts'
 import { KV } from '../kv.ts'
 import type { Subprocess } from '../infra/subprocess.ts'
-import { runAsWorker, verifyDirectory } from '../infra/environment.ts'
+import { NO_REPLACED_HISTORY, runAsWorker, verifyDirectory } from '../infra/environment.ts'
 import type { Settings } from '../policy.ts'
 import type { Store } from '../app/store.ts'
 import { Later, type Effects } from '../app/effects.ts'
@@ -62,7 +62,7 @@ const ticketWorktreeName = (name: string, id: string): string => `${WorktreeName
 /** Host dependencies used by `ClaudeExecutor`. */
 export interface ExecutorHost {
   /** The Claude backend: worker session handles and the events the Executor follows. */
-  readonly backend: Pick<ClaudeBackend, 'on' | 'get'>
+  readonly backend: Pick<ClaudeBackend, 'on' | 'get' | 'discard'>
   /** Runs workspace prepare commands. */
   readonly subprocess: Subprocess
   /** Where the Executor reports what happened to Assignments and Inputs. */
@@ -272,9 +272,10 @@ export class ClaudeExecutor implements Executor {
     // Enforce a timeout so a hung prepare command (such as on a credential prompt) fails the ticket instead of holding a worker slot indefinitely.
     const signal = AbortSignal.any([this.host.lifetime, AbortSignal.timeout(PREPARE_TIMEOUT_MS)])
     // The host's git here runs unsandboxed with `GIT_CONFIG_GLOBAL` set to the worker git configuration, so it runs no hook a config file
-    // names; `GIT_CONFIG_*` entries take precedence over every config file (git-config ENVIRONMENT).
+    // names; `GIT_CONFIG_*` entries take precedence over every config file (git-config ENVIRONMENT). It also ignores replace refs and
+    // grafts, so nothing a worker wrote into a repository it could reach changes the base this Ticket checks out (R3-1).
     if (command) await runAsWorker(this.host.subprocess, ['sh', '-c', command], dirname(directory), signal,
-      { ...env, GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null' })
+      { ...env, GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null', ...NO_REPLACED_HISTORY })
       .catch(async (error: unknown) => {
         // Remove an empty directory left by a failed prepare command so a later retry does not treat it as already prepared.
         await rmdir(directory).catch(() => { /* Absent, or holding what the command wrote, which the output explains. */ })
@@ -381,7 +382,8 @@ export class ClaudeExecutor implements Executor {
   /**
    * After the ending transaction commits (so a rollback leaves the worker working, and a launch the same transaction queued
    * starts after it): ends the look at its background work, interrupts its turn unless its last word was a `ready` or `dropped`
-   * report with no Input delivered since, and stops its background tasks, including those it left to a person.
+   * report with no Input delivered since, and stops its background tasks, including those it left to a person. When the Ticket
+   * ended for good and its Session's process is gone, the Session's cache and temporary directories go.
    */
   stop(ticket: Ticket, assignment: Assignment, _reason: string): void {
     this.transient.delete(assignment.id); this.transient.delete(`launch:${assignment.id}`)
@@ -389,6 +391,7 @@ export class ClaudeExecutor implements Executor {
     const busy = !!assignment.deliveredAt && !!report && assignment.deliveredAt >= report.at
     const ownTurn = (report?.state === 'ready' || report?.state === 'dropped') && !busy
     const sessionId = workerSessionId(ticket.id)
+    const ended = !liveTicket(ticket)
     this.host.store.afterCommit(() => {
       this.settling.get(ticket.id)?.abort()
       const handle = this.host.backend.get(sessionId)
@@ -396,6 +399,8 @@ export class ClaudeExecutor implements Executor {
       this.track(ticket.id, (async () => {
         if (handle && !ownTurn) await handle.interrupt().catch(() => {})
         if (handle) await stopBackground(handle)
+        // The Session stays open for a resume; its directories go once its process is gone (here, or at its `exited`, R3-3).
+        if (ended && (!handle || handle.status() === 'closed')) await this.host.backend.discard(sessionId)
       })())
       this.left.delete(ticket.id); this.personal.delete(ticket.id)
     })
@@ -543,6 +548,11 @@ export class ClaudeExecutor implements Executor {
       if (event.uuids.some(uuid => !this.host.sessions.sentByHost(event.key, uuid))) this.personal.set(ticketId, now())
       this.consumed(ticketId, event.uuids); return
     }
+    if (event.type === 'exited') {
+      // An idle close keeps the session's directories for the next turn; the process of an ended Ticket's Session takes them along (R3-3).
+      const owner = this.host.store.tickets.get(ticketId)
+      if (owner && !liveTicket(owner)) void this.background(this.host.backend.discard(event.key))
+    }
     if (event.type === 'turn-ended') this.turning.delete(ticketId)
     const cut = event.type === 'exited' && this.turning.delete(ticketId)
     // What the process was sent and never took, such as an Input written just before it ended, is not in the Session it resumes.
@@ -569,7 +579,7 @@ export class ClaudeExecutor implements Executor {
     if (result.isError || result.subtype.startsWith('error_')) {
       const message = [...result.errors ?? [], result.text ?? ''].join('\n').trim() || result.subtype
       // The assistant error and status tell a rate limit apart, which turns into a budget hold once its retries are spent.
-      const verdict = classify({ kind: 'result', subtype: result.subtype, isError: true, message,
+      const verdict = classify({ kind: 'result', subtype: result.subtype, isError: true, message, hostInterrupted: result.interrupted === true,
         ...result.assistantError ? { assistantError: result.assistantError } : {}, ...result.status !== undefined ? { status: result.status } : {} },
         { rateLimitRetries: this.transient.get(assignment.id) ?? 0 })
       if (verdict) this.failure(ticket, assignment, verdict.class, message)

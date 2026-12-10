@@ -2,6 +2,7 @@
  * The two session profiles that `cordis.patch.yml` configured for the earlier host (the worker and router presets), as typed data,
  * and the CLI isolation flags measured in the W0 spike (docs/evidence/w0-claude-flags.md; `W0 #n` below refers to its items).
  */
+import { createHash } from 'node:crypto'
 import { readdirSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
@@ -103,11 +104,36 @@ const HOME_SECRETS = ['.config/gh', '.lark-cli', '.ssh', '.aws', '.config/claude
  * Read tool is denied them there; the orchestrator leaves CLI reads to workers (prompts/cli.md), so its sandbox is denied them too.
  */
 const AGENT_SECRETS = ['.config/gh-agent', '.lark-cli-superagent']
+/** The default of `isolation.agentSecretPaths`: the agent's credential directories under `home`. */
+export const defaultAgentSecretPaths = (home: string = homedir()): string[] => AGENT_SECRETS.map(name => join(home, name))
+/**
+ * The file name of a session key: the key itself when it is plainly safe, else its sanitised form and a hash of the key, so two keys that
+ * sanitise alike (or differ only in case, on a case-insensitive disk) never share run files or a cache directory.
+ */
+export const safeName = (key: string): string => /^[a-z0-9][a-z0-9._-]*$/.test(key) ? key
+  : `${key.replace(/[^A-Za-z0-9._-]/g, '_')}+${createHash('sha256').update(key).digest('hex').slice(0, 8)}`
 /** Where each session's package manager caches go, which its sandboxed commands may write; the default `~/.npm` and the like are not writable. */
-export const sessionCacheDir = (key: string): string => join(tmpdir(), 'claude-superagent-cache', key.replace(/[^A-Za-z0-9._-]/g, '_'))
-/** The variables that point npm, pip and Yarn at `dir` (`sessionCacheDir`). */
-export const cacheEnv = (dir: string): Record<string, string> =>
-  ({ npm_config_cache: join(dir, 'npm'), PIP_CACHE_DIR: join(dir, 'pip'), YARN_CACHE_FOLDER: join(dir, 'yarn') })
+export const sessionCacheDir = (key: string): string => join(tmpdir(), 'claude-superagent-cache', safeName(key))
+/**
+ * The session's own root for `CLAUDE_CODE_TMPDIR`: Claude Code's sandbox then gives the session's commands `<root>/claude-<uid>` as
+ * `$TMPDIR` and no longer opens the `/tmp/claude-<uid>` every other session on the machine shares. It is short on purpose: for a long
+ * override the CLI falls back to the shared directory without saying so (2.1.341: a 25-character root kept its own `$TMPDIR`, a
+ * 43-character one fell back; docs/evidence/w5-sandbox-writes.md). The hash covers the user and the state directory, so two
+ * installations never meet in one.
+ */
+export const sessionTmpDir = (key: string, stateDir: string): string =>
+  `/tmp/csa-${createHash('sha256').update(JSON.stringify([process.getuid?.() ?? 0, stateDir, key])).digest('hex').slice(0, 12)}`
+/**
+ * The variables that point npm, pnpm, pip, uv, Yarn and Go at `dir` (`sessionCacheDir`), measured in docs/evidence/w5-sandbox-writes.md.
+ * pnpm 11 reads only `pnpm_config_*`. `XDG_CACHE_HOME` is not set: it would also move corepack's cache, so corepack would fetch pnpm
+ * again in every session, which failed inside the sandbox. `CARGO_HOME` is left alone: it also holds cargo's configuration, registry
+ * credentials and installed binaries, and crates.io is not an allowed host by default (docs/006).
+ */
+export const cacheEnv = (dir: string): Record<string, string> => ({
+  npm_config_cache: join(dir, 'npm'), PIP_CACHE_DIR: join(dir, 'pip'), YARN_CACHE_FOLDER: join(dir, 'yarn'),
+  pnpm_config_store_dir: join(dir, 'pnpm', 'store'), pnpm_config_cache_dir: join(dir, 'pnpm', 'cache'), UV_CACHE_DIR: join(dir, 'uv'),
+  GOMODCACHE: join(dir, 'go', 'mod'), GOCACHE: join(dir, 'go', 'build'),
+})
 /** Files under the Claude Code configuration directory that would change how a later session starts, or run code outside the sandbox. */
 const CLAUDE_CONFIG_PROTECTED = ['settings.json', 'settings.local.json', 'hooks', 'plugins', 'skills', 'agents', 'commands', 'CLAUDE.md']
 /**
@@ -162,6 +188,10 @@ export interface IsolationOptions {
   cacheDir?: string
   /** Where `GH_CONFIG_DIR` and `LARKSUITE_CLI_CONFIG_DIR` are read from, when they name other credential directories; default `process.env`. */
   env?: Readonly<Record<string, string | undefined>>
+  /** The agent's own CLI credential directories (`isolation.agentSecretPaths`); default `defaultAgentSecretPaths(home)`. */
+  agentSecretPaths?: readonly string[]
+  /** Whether Claude Code adds its commit trailer and pull request attribution; default false, as the agent's account authors the work. */
+  attribution?: boolean
 }
 /**
  * The `--settings` content: the PreToolUse hook, the sandbox, and permission deny rules.
@@ -181,7 +211,7 @@ export function isolationSettings(options: IsolationOptions): Record<string, unk
   const readable = new Set(STATE_READABLE.map(name => join(stateDir, name)))
   const secrets = [...HOME_SECRETS.map(name => join(home, name)), join(options.claudeConfigDir, '.credentials*'), join(stateDir, 'run')]
   const env = options.env ?? process.env
-  const agentSecrets = [...new Set([...AGENT_SECRETS.map(name => join(home, name)),
+  const agentSecrets = [...new Set([...options.agentSecretPaths ?? defaultAgentSecretPaths(home),
     ...[env.GH_CONFIG_DIR, env.LARKSUITE_CLI_CONFIG_DIR].filter((path): path is string => !!path && isAbsolute(path))])]
   const router = options.role === 'orchestrator'
   const denyRead = [...new Set([...secrets, ...router ? agentSecrets : [], ...options.denyRead ?? []])]
@@ -189,6 +219,8 @@ export function isolationSettings(options: IsolationOptions): Record<string, unk
     ...CLAUDE_CONFIG_PROTECTED.map(name => join(options.claudeConfigDir, name)), join(home, '.claude.json')])]
   const readFence = fenced.filter(path => !readable.has(path))
   return {
+    // settings-reference `attribution`: `false` drops the Co-Authored-By trailer, the PR text and the session link (2.1.281 or later).
+    ...options.attribution ? {} : { attribution: false },
     ...options.hookCommand ? { hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: options.hookCommand }] }] } } : {},
     sandbox: {
       enabled: true, failIfUnavailable: true, allowUnsandboxedCommands: false,

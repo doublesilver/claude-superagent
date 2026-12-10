@@ -80,7 +80,7 @@ A person who wants to work in a Ticket's Executor Session turns on **Take the Se
 
 Before the first Assignment, if the Ticket directory does not exist, the prepare command runs once with `sh` in the execution root. It has ten minutes to finish. Without a prepare command, the worker starts in an empty directory.
 
-A failed command fails the Ticket and records its output. A retry or a person's message on one of the Ticket's Threads tries preparation again. A typical command uses `git worktree` to create a checkout. A pull request belongs to the Ticket when its branch's last path segment matches the Ticket's short name.
+A failed command fails the Ticket and records its output. A retry or a person's message on one of the Ticket's Threads tries preparation again. A typical command makes the Ticket its own `git clone --shared` of a local clone; a linked `git worktree` would let the worker write the shared `.git` that later Tickets start from (`docs/006-deployment.md`). A pull request belongs to the Ticket when its branch's last path segment matches the Ticket's short name.
 
 ### Concurrency
 
@@ -151,7 +151,7 @@ Sources poll subscribed Threads while a live Ticket subscribes, and for two week
 
 When an Executor Session reports `blocked` or `failed`, or fails to start or errors, which records `failed`, the Ticket takes no automatic Input.
 
-A passing failure of the model provider or the network, an HTTP 408, 429 or 5xx or a refused, reset or timed-out connection, is tried again first, three times with a growing backoff: a launch runs again, and a worker whose turn failed is told to go on; a failed prepare command is not tried again. Claude Code's own retries of the model API come first and show on the `models` health entry. Repeated `rate_limit` results, or a usage-limit signal, are a budget hold and do not fail the Ticket. Any other failure that is not passing, such as an authentication error or a turn that hit its turn or budget limit, fails it. A turn that ends `error_during_execution`, which is what an interrupted turn ends with, is not passing unless it carries a 408, 429 or 5xx status or a passing model error.
+A passing failure of the model provider or the network, an HTTP 408, 429 or 5xx or a refused, reset or timed-out connection, is tried again first, three times with a growing backoff: a launch runs again, and a worker whose turn failed is told to go on; a failed prepare command is not tried again. Claude Code's own retries of the model API come first and show on the `models` health entry. Repeated `rate_limit` results, or a usage-limit signal, are a budget hold and do not fail the Ticket. Any other failure that is not passing, such as an authentication error or a turn that hit its turn or budget limit, fails it. A turn that ends `error_during_execution`, which is what an interrupted turn ends with, is not passing when the host interrupted, stopped or closed it, unless it carries a 408, 429 or 5xx status or a passing model error. One the host did not ask for, with no status and no model error, is passing and tried again within the same limit.
 
 A budget hold stops all Claude work until the limit resets: launches, Input deliveries, relays to the main Session and candidate deliveries wait, and the workers it stopped are told to go on after. A restart during the hold keeps it.
 
@@ -231,7 +231,7 @@ Sources keep recording Triggers, and a running Executor turn is not interrupted.
 
 A person's message to an ended Ticket waits: the first pass after the pause resumes the Ticket, if its Mandate holds under the Policy then.
 
-An Eval in progress does not expire during a pause; its deadline moves later by the pause's length.
+An Eval in progress does not expire during a pause, nor during a usage limit hold; its deadline moves later by their length.
 ### Invalid configuration
 
 A stored Source configuration that its kind rejects disables that Source instance.

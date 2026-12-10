@@ -46,10 +46,16 @@ describe('error classification (PORT-PLAN 3.5)', () => {
       expect(classify({ kind: 'result', subtype, isError: true })?.class).toBe('permanent')
     }
   })
-  it('W0 #6: an interrupted turn (error_during_execution, api_error_status null) is not transient, even when its message looks like a network error', () => {
-    expect(classify({ kind: 'result', subtype: 'error_during_execution', isError: true })).toMatchObject({ class: 'permanent', reason: 'error_during_execution' })
-    expect(classify({ kind: 'result', subtype: 'error_during_execution', isError: true, status: null })?.class).toBe('permanent')
-    expect(classify({ kind: 'result', subtype: 'error_during_execution', isError: true, message: 'fetch failed ECONNRESET' })?.class).toBe('permanent')
+  it('W0 #6: a turn the host interrupted (error_during_execution, api_error_status null) is not retried, even when its message looks like a network error', () => {
+    expect(classify({ kind: 'result', subtype: 'error_during_execution', isError: true, hostInterrupted: true })).toMatchObject({ class: 'permanent', reason: 'error_during_execution' })
+    expect(classify({ kind: 'result', subtype: 'error_during_execution', isError: true, status: null, hostInterrupted: true })?.class).toBe('permanent')
+    expect(classify({ kind: 'result', subtype: 'error_during_execution', isError: true, message: 'fetch failed ECONNRESET', hostInterrupted: true })?.class).toBe('permanent')
+    expect(classify({ kind: 'result', subtype: 'error_during_execution', isError: true, status: 400, hostInterrupted: true })?.class).toBe('permanent')
+  })
+  it('E-1: an error_during_execution the host did not ask for, with no status or assistant error, is passing, so the retry cap applies', () => {
+    expect(classify({ kind: 'result', subtype: 'error_during_execution', isError: true })).toMatchObject({ class: 'transient' })
+    expect(classify({ kind: 'result', subtype: 'error_during_execution', isError: true, status: null, hostInterrupted: false })?.class).toBe('transient')
+    // A model API status the turn carries still decides, as for any other failed result.
     expect(classify({ kind: 'result', subtype: 'error_during_execution', isError: true, status: 400 })?.class).toBe('permanent')
   })
   it('classifies an error_during_execution that carries a model API failure by its status or assistant error, as other results (the CLI also uses the subtype for startup failures)', () => {

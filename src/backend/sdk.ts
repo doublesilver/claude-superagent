@@ -1,12 +1,13 @@
 /** `ClaudeBackend` on the Claude Agent SDK: one streaming-input `query()` per session, in the host process. */
 import { mkdirSync } from 'node:fs'
+import { rm } from 'node:fs/promises'
 import { createSdkMcpServer, getSessionInfo, getSessionMessages, query, tool } from '@anthropic-ai/claude-agent-sdk'
 import type { HookCallback, Options, SDKMessage, SDKUserMessage, SettingSource, Settings } from '@anthropic-ai/claude-agent-sdk'
 import { toBackendError } from './errors.ts'
 import { noWaitRefusal } from './bash-guard.ts'
 import { MCP_SERVER, toRawShape, toolContent } from './host-tools.ts'
 import { sessionUuid } from './ids.ts'
-import { cacheEnv, isolationSettings, profileEnv, roleOptions, sessionCacheDir, type IsolationOptions } from './profiles.ts'
+import { cacheEnv, isolationSettings, profileEnv, roleOptions, sessionCacheDir, sessionTmpDir, type IsolationOptions } from './profiles.ts'
 import type { BackendError, BackendEvent, ClaudeBackend, HostTool, OutboundMessage, SessionHandle, SessionKey, SessionSpec, TaskInfo, ToolProfile,
   TranscriptEntry, TurnResult } from './types.ts'
 
@@ -133,6 +134,8 @@ class SdkSession implements SessionHandle {
   private turnConsumed: string[] = []
   private inTurn = false
   private assistantError: string | undefined
+  /** The host asked the running turn to end; the next result carries it (`TurnResult.interrupted`). */
+  private interruptRequested = false
   private lastText = ''
   private closing = false
   private waiters: { resolve: () => void; reject: (error: unknown) => void }[] = []
@@ -153,8 +156,8 @@ class SdkSession implements SessionHandle {
   private options(tools: HostTool[], resume: boolean): Options {
     const { spec } = this
     const { profile } = spec
-    const cacheDir = sessionCacheDir(spec.key)
-    mkdirSync(cacheDir, { recursive: true, mode: 0o700 })
+    const cacheDir = sessionCacheDir(spec.key), tmpDir = this.owner.tmpDir(spec.key)
+    for (const dir of [cacheDir, tmpDir]) mkdirSync(dir, { recursive: true, mode: 0o700 })
     const server = tools.length ? { alwaysLoad: true, ...createSdkMcpServer({ name: MCP_SERVER, alwaysLoad: true, tools: tools.map(hostTool => tool(hostTool.name, hostTool.description,
       toRawShape(hostTool), async args => {
         try {
@@ -183,7 +186,7 @@ class SdkSession implements SessionHandle {
       ...server ? { mcpServers: { [MCP_SERVER]: server }, strictMcpConfig: true } : {},
       hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [bashHook(profile)] }] },
       // Replaces the child environment: only what the host allowlisted plus the profile's own variables.
-      env: { ...spec.env, ...profileEnv(profile), ...cacheEnv(cacheDir) },
+      env: { ...spec.env, ...profileEnv(profile), ...cacheEnv(cacheDir), CLAUDE_CODE_TMPDIR: tmpDir },
       abortController: this.abort,
     }
   }
@@ -207,7 +210,9 @@ class SdkSession implements SessionHandle {
     this.input.push(frame)
   }
   async interrupt(): Promise<void> {
-    if (this.state === 'running') await this.query.interrupt()
+    if (this.state !== 'running') return
+    this.interruptRequested = true
+    await this.query.interrupt()
   }
   async stopTask(taskId: string): Promise<boolean> {
     const info = this.tasks.get(taskId)
@@ -220,6 +225,7 @@ class SdkSession implements SessionHandle {
   async close(options: { graceMs: number }): Promise<void> {
     if (this.state === 'closed' || this.closing) return
     this.closing = true
+    if (this.state === 'running') this.interruptRequested = true
     for (const [taskId, info] of [...this.tasks]) {
       this.tasks.delete(taskId)
       this.owner.emit({ type: 'task', key: this.key, taskId, status: 'stopped', info })
@@ -285,10 +291,12 @@ class SdkSession implements SessionHandle {
         const errors = [...failed ? message.errors : [], ...this.assistantError ? [this.assistantError] : []]
         const status = (message as { api_error_status?: unknown }).api_error_status
         const known = typeof status === 'number' ? { status } : {}
-        const error = failed || message.is_error ? toBackendError({ kind: 'result', subtype: message.subtype, isError: message.is_error,
+        const interrupted = this.interruptRequested
+        this.interruptRequested = false
+        const error = failed || message.is_error ? toBackendError({ kind: 'result', subtype: message.subtype, isError: message.is_error, hostInterrupted: interrupted,
           message: errors.join('\n'), ...this.assistantError ? { assistantError: this.assistantError } : {}, ...known }, errors.join('\n') || message.subtype) : undefined
         const result: TurnResult = { subtype: message.subtype, isError: message.is_error, ...!failed && message.result ? { text: message.result } : {},
-          ...errors.length ? { errors } : {}, ...error ? { error } : {}, ...this.assistantError ? { assistantError: this.assistantError } : {}, ...known, costUsd: message.total_cost_usd, modelUsage: message.modelUsage, numTurns: message.num_turns,
+          ...errors.length ? { errors } : {}, ...error ? { error } : {}, ...interrupted ? { interrupted } : {}, ...this.assistantError ? { assistantError: this.assistantError } : {}, ...known, costUsd: message.total_cost_usd, modelUsage: message.modelUsage, numTurns: message.num_turns,
           consumed: this.turnConsumed, permissionDenials: message.permission_denials.length }
         this.turnConsumed = []
         this.inTurn = false
@@ -362,6 +370,8 @@ export class SdkBackend implements ClaudeBackend {
   /** Sessions this process opened, with whether a message ever reached them (only then does a transcript exist to resume). */
   private readonly known = new Map<string, { cwd: string; used: boolean }>()
   private readonly listeners = new Set<(event: BackendEvent) => void>()
+  /** Discards in progress, which an open of the same session waits for so it does not lose the directories it creates. */
+  private readonly discarding = new Map<SessionKey, Promise<void>>()
   constructor(private readonly options: SdkBackendOptions = {}) {
     this.queryFn = options.query ?? (params => query(params))
     this.isolation = options.isolation
@@ -380,11 +390,14 @@ export class SdkBackend implements ClaudeBackend {
   }
   /** @internal Applies an SDK message to a session synchronously, as if the stream had delivered it. */
   feed(key: SessionKey, message: SDKMessage): void { this.sessions.get(key)?.handle(message) }
+  /** @internal The session's `CLAUDE_CODE_TMPDIR` (`sessionTmpDir`). */
+  tmpDir(key: SessionKey): string { return sessionTmpDir(key, this.isolation?.stateDir ?? '') }
   private stored(sessionId: string, dir: string | undefined): Promise<boolean> {
     const info = this.options.sessionInfo ?? ((id: string, options: { dir?: string }) => getSessionInfo(id, options))
     return info(sessionId, dir ? { dir } : {}).then(found => found !== undefined, () => false)
   }
   async open(spec: SessionSpec, tools: HostTool[], signal: AbortSignal): Promise<SessionHandle> {
+    await this.discarding.get(spec.key)?.catch(() => undefined)
     const existing = this.sessions.get(spec.key)
     if (existing) return existing
     const sessionId = sessionUuid(spec.key)
@@ -420,6 +433,12 @@ export class SdkBackend implements ClaudeBackend {
   on(listener: (event: BackendEvent) => void): () => void {
     this.listeners.add(listener)
     return () => { this.listeners.delete(listener) }
+  }
+  async discard(key: SessionKey): Promise<void> {
+    if (this.sessions.has(key)) return
+    const run = Promise.all([sessionCacheDir(key), this.tmpDir(key)].map(dir => rm(dir, { recursive: true, force: true }))).then(() => {})
+    this.discarding.set(key, run)
+    try { await run } finally { if (this.discarding.get(key) === run) this.discarding.delete(key) }
   }
   async dispose(graceMs: number): Promise<void> {
     await Promise.all([...this.sessions.values()].map(session => session.close({ graceMs })))

@@ -1032,7 +1032,9 @@ it('runs the prepare command once for a new ticket, under the execution root wit
   expect(runs()).toEqual([expect.objectContaining({ argv: ['sh', '-c', 'git -C /srv/widgets worktree add "$SUPERAGENT_DIR" -b "agent/$SUPERAGENT_NAME"'], cwd: join(directory, 'work'),
     env: expect.objectContaining({ SUPERAGENT_DIR: ticket.execution!.directory, SUPERAGENT_NAME: ticket.execution!.name, SUPERAGENT_GITHUB_REPOSITORY: 'acme/widgets', SUPERAGENT_FEISHU_CHAT: CHAT,
       // The host's unsandboxed git runs no hook a config file names: the hooks path is set where no config file overrides it (H1).
-      GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null' }) })])
+      GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null',
+      // A replace ref or graft a worker wrote cannot change the base the prepare command checks out (R3-1).
+      GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '/dev/null/grafts' }) })])
   // A retry reuses the prepared directory.
   await runTool(`worker-${ticket.id}`, 'orchestrator_report', { state: 'failed', summary: 'offline' })
   await runtime.engine.retryTicket(ticket.id)

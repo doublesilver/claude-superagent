@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:f
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { DEFAULT_ALLOWED_DOMAINS } from '../src/backend/profiles.ts'
+import { DEFAULT_ALLOWED_DOMAINS, defaultAgentSecretPaths } from '../src/backend/profiles.ts'
 import { loadConfig, parseConfig, watchConfig } from '../src/config.ts'
 
 let dir: string
@@ -37,13 +37,19 @@ describe('configuration file', () => {
       expect(() => parseConfig(bad), JSON.stringify(bad)).toThrow('invalid')
   })
   it('takes extra secret paths and the sandbox host allowlist under isolation, defaulting to the built-in hosts', () => {
-    expect(parseConfig({}).isolation).toEqual({ extraDenyPaths: [], allowedDomains: [...DEFAULT_ALLOWED_DOMAINS] })
-    expect(parseConfig({ isolation: { extraDenyPaths: ['/srv/keys'], allowedDomains: ['github.com', '*.example.com', 'api.example.com:443'] } }).isolation)
-      .toEqual({ extraDenyPaths: ['/srv/keys'], allowedDomains: ['github.com', '*.example.com', 'api.example.com:443'] })
+    expect(parseConfig({}).isolation).toEqual({ extraDenyPaths: [], allowedDomains: [...DEFAULT_ALLOWED_DOMAINS], agentSecretPaths: defaultAgentSecretPaths() })
+    expect(parseConfig({ isolation: { extraDenyPaths: ['/srv/keys'], allowedDomains: ['github.com', '*.example.com', 'api.example.com:443'], agentSecretPaths: ['/srv/agent/gh'] } }).isolation)
+      .toEqual({ extraDenyPaths: ['/srv/keys'], allowedDomains: ['github.com', '*.example.com', 'api.example.com:443'], agentSecretPaths: ['/srv/agent/gh'] })
     // The management API and the host's MCP server listen on loopback; a worker must not be able to reach them.
     for (const bad of [{ extraDenyPaths: ['relative'] }, { extraDenyPaths: ['~/x'] }, { allowedDomains: ['localhost'] }, { allowedDomains: ['127.0.0.1:4317'] },
-      { allowedDomains: ['*'] }, { allowedDomains: ['[::1]'] }, { allowedDomains: ['app.localhost'] }, { allowedDomains: ['0.0.0.0'] }, { allowedDomains: ['http://github.com'] }, { secretPaths: [] }])
+      { allowedDomains: ['*'] }, { allowedDomains: ['[::1]'] }, { allowedDomains: ['app.localhost'] }, { allowedDomains: ['0.0.0.0'] }, { allowedDomains: ['http://github.com'] }, { secretPaths: [] },
+      { agentSecretPaths: ['relative'] }])
       expect(() => parseConfig({ isolation: bad }), JSON.stringify(bad)).toThrow(/isolation/)
+  })
+  it('leaves Claude Code\'s commit and PR attribution off unless turned on', () => {
+    expect(parseConfig({}).attribution).toBe(false)
+    expect(parseConfig({ attribution: true }).attribution).toBe(true)
+    expect(() => parseConfig({ attribution: 'yes' })).toThrow('attribution')
   })
   it('reports unreadable JSON by file', () => {
     writeFileSync(file, '{')

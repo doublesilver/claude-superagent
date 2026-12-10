@@ -6,7 +6,8 @@ export type ErrorSignal =
   | { kind: 'api-retry'; error: string; status: number | null }
   /** W0 #9: a `rate_limit_event` frame whose `status` is `rejected` (its real shape is not reproduced; `resetsAt` is epoch seconds in the frame). */
   | { kind: 'usage-limit'; resetsAt?: string }
-  | { kind: 'result'; subtype: string; isError: boolean; assistantError?: string; status?: number | null; message?: string }
+  /** `hostInterrupted`: the host asked for the turn to end (an interrupt, a stop or a close) before this result came. */
+  | { kind: 'result'; subtype: string; isError: boolean; assistantError?: string; status?: number | null; message?: string; hostInterrupted?: boolean }
   | { kind: 'exit'; code: number | null; signal: string | null; spawnError?: string; gotResult: boolean }
 export interface Classification {
   class: ErrorClass
@@ -18,9 +19,10 @@ const PERMANENT_ERRORS = new Set(['authentication_failed', 'oauth_org_not_allowe
 const TRANSIENT_ERRORS = new Set(['overloaded', 'server_error'])
 const PERMANENT_SUBTYPES = new Set(['error_max_turns', 'error_max_budget_usd'])
 /**
- * `error_during_execution` is what an interrupted turn ends with, with `api_error_status: null` (W0 #6 recordings), so retrying it would
- * redo work the host cancelled on purpose. The CLI also writes it for a known startup failure and an auto-mode abort (2.1.341 bundle text,
- * settings docs); one that carries a model API status or assistant error is classified by those, like any other failed result.
+ * `error_during_execution` is what an interrupted turn ends with, with `api_error_status: null` (W0 #6 recordings): when the host asked
+ * for that, retrying would redo work it cancelled on purpose. The CLI also writes it for a known startup failure and an auto-mode abort
+ * (2.1.341 bundle text, settings docs), which the host did not ask for: those are passing, under the retry cap. One that carries a model
+ * API status or assistant error is classified by those, like any other failed result.
  */
 const INTERRUPTED = 'error_during_execution'
 const SPAWN_FAILURES = new Set(['ENOENT', 'EACCES', 'ENOEXEC', 'EPERM'])
@@ -45,7 +47,8 @@ export function classify(signal: ErrorSignal, context: { rateLimitRetries?: numb
       if (!signal.isError && !PERMANENT_SUBTYPES.has(signal.subtype) && signal.subtype !== INTERRUPTED) return undefined
       if (PERMANENT_SUBTYPES.has(signal.subtype)) return { class: 'permanent', reason: signal.subtype }
       const error = signal.assistantError
-      if (signal.subtype === INTERRUPTED && !error && !transientStatus(signal.status)) return { class: 'permanent', reason: signal.subtype }
+      if (signal.subtype === INTERRUPTED && !error && signal.hostInterrupted) return { class: 'permanent', reason: signal.subtype }
+      if (signal.subtype === INTERRUPTED && !error && typeof signal.status !== 'number') return { class: 'transient', reason: `${signal.subtype} the host did not ask for` }
       if (error && PERMANENT_ERRORS.has(error)) return { class: 'permanent', reason: error }
       if (error === 'rate_limit' || signal.status === 429) {
         return (context.rateLimitRetries ?? 0) >= RATE_LIMIT_RETRIES

@@ -28,15 +28,16 @@ export class Evals extends EnginePart {
   constructor(options: EngineOptions, private readonly tickets: Tickets) { super(options) }
 
   /**
-   * Expire a Thread's Eval past its deadline (see `expire`), unless processing is paused: then the Eval notes when the
-   * processing pause began, and once processing resumes its deadline moves forward by the pause's length. An Eval whose
-   * candidate has not reached the assessor's Session does not expire.
+   * Expire a Thread's Eval past its deadline (see `expire`), unless processing is paused or a usage limit hold keeps the assessor's
+   * Session from answering: then the Eval notes when that began, and once it is over its deadline moves forward by its length. An
+   * Eval whose candidate has not reached the assessor's Session does not expire.
    */
   due(thread: Thread, policy: Policy): void {
     const evaluation = thread.evaluating
-    if (!evaluation || (policy.paused && evaluation.pausedAt)) return
+    const paused = policy.paused || (this.options.held?.() ?? false)
+    if (!evaluation || (paused && evaluation.pausedAt)) return
     const now = this.now()
-    if (policy.paused) evaluation.pausedAt = now
+    if (paused) evaluation.pausedAt = now
     else if (evaluation.pausedAt) {
       evaluation.deadline = new Date(Date.parse(evaluation.deadline) + Date.parse(now) - Date.parse(evaluation.pausedAt)).toISOString()
       delete evaluation.pausedAt

@@ -49,7 +49,7 @@ Ask in this order, one per message, following the flow of work in [docs/001-doma
 
 **Execution: what the agent does with a Ticket.**
 
-7. **Checkout.** Which local clone of the repository should each Ticket check out from? [A new clone under `~/src/<name>`.]
+7. **Checkout.** Which local clone of the repository should each Ticket clone from? [A new clone under `~/src/<name>`, used for nothing else; each Ticket gets its own `git clone --shared` of it, as in the Execution step of `docs/006-deployment.md`.]
 8. **Commit identity.** Who should the agent's commits name as author? [The agent account, so its work is visibly its own.] Another identity, such as the operator's, goes into the Delivery requirements prompt section.
 9. **Auto-merge.** Should the agent enable auto-merge on its own pull requests once they are ready and approved? [No: people merge until the agent's pull requests have been right for a while.] The agent never enables it as the agent account, so with yes it needs the GitHub CLI of another account that may merge: ask the operator to sign one in among the operator steps, and name it in Delivery requirements. With no, remove the auto-merge paragraph from Delivery requirements.
 10. **Backend.** Should the agent run on the `superagent` user's Claude subscription (`cli`), or on an Anthropic API key billed per token (`sdk`)? [`cli`: no key to store, and the cost is the subscription. `sdk` only if the subscription does not fit.]

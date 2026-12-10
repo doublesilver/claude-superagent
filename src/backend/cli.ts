@@ -3,7 +3,6 @@
  * (PORT-PLAN 3.3 with the W0 corrections in docs/evidence/w0-claude-flags.md).
  */
 import { spawn as nodeSpawn, type ChildProcess } from 'node:child_process'
-import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { mkdir, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
@@ -13,7 +12,7 @@ import { fileURLToPath } from 'node:url'
 import { toBackendError } from './errors.ts'
 import { MCP_SERVER } from './host-tools.ts'
 import { McpHttpHost } from './mcp-http.ts'
-import { CLI_COMMON_ARGS, CLI_ISOLATION_ARGS, NO_WAIT_MAX_TIMEOUT_MS, cacheEnv, isolationSettings, profileEnv, sessionCacheDir } from './profiles.ts'
+import { CLI_COMMON_ARGS, CLI_ISOLATION_ARGS, NO_WAIT_MAX_TIMEOUT_MS, cacheEnv, isolationSettings, profileEnv, safeName, sessionCacheDir, sessionTmpDir } from './profiles.ts'
 import { parseFrame, StreamTranslator, type Signal } from './stream-json.ts'
 import { sessionUuid } from './ids.ts'
 import type { BackendError, BackendEvent, ClaudeBackend, HostTool, OutboundMessage, SessionHandle, SessionKey, SessionSpec, TaskInfo,
@@ -37,6 +36,10 @@ export interface CliBackendOptions {
   protectedPaths?: readonly string[]
   /** Hosts sandboxed commands may reach; default `DEFAULT_ALLOWED_DOMAINS`. */
   allowedDomains?: readonly string[]
+  /** The agent's CLI credential directories (`isolation.agentSecretPaths`); default the two of docs/006. */
+  agentSecretPaths?: readonly string[]
+  /** Whether Claude Code adds its commit trailer and pull request attribution; default false. */
+  attribution?: boolean
   /** Replaceable `child_process.spawn`, for tests. */
   spawn?: typeof nodeSpawn
   /** How long `open` waits for the CLI to answer its first control request. */
@@ -55,12 +58,6 @@ const FALLBACK_MODELS = [{ id: 'opus', label: 'Opus' }, { id: 'sonnet', label: '
 const quote = (word: string): string => /^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replaceAll("'", `'\\''`)}'`
 /** How many transcript entries a session keeps in memory, for the reads made before Claude Code wrote its transcript file. */
 export const TRANSCRIPT_MEMORY = 500
-/**
- * The run file name of `key`: the key itself when it is plainly safe, else its sanitised form and a hash of the key, so two keys that
- * sanitise alike (or differ only in case, on a case-insensitive disk) never share files.
- */
-const safeName = (key: string): string => /^[a-z0-9][a-z0-9._-]*$/.test(key) ? key
-  : `${key.replace(/[^A-Za-z0-9._-]/g, '_')}+${createHash('sha256').update(key).digest('hex').slice(0, 8)}`
 const flatText = (content: unknown): string => typeof content === 'string' ? content
   : Array.isArray(content) ? content.map(block => block && typeof block === 'object' && (block as { type?: unknown }).type === 'text' ? String((block as { text?: unknown }).text ?? '') : '').join('') : ''
 
@@ -150,6 +147,7 @@ class CliSession implements SessionHandle {
   }
   async interrupt(): Promise<void> {
     if (this.state !== 'running') return
+    this.translator.interruptRequested = true
     await this.control({ subtype: 'interrupt' })
   }
   async stopTask(taskId: string): Promise<boolean> {
@@ -167,6 +165,7 @@ class CliSession implements SessionHandle {
   async close(options: { graceMs: number }): Promise<void> {
     if (this.closing) return this.exited
     this.cancelIdle?.()
+    if (this.state === 'running') this.translator.interruptRequested = true
     this.state = 'closing'
     this.child.kill('SIGINT')
     const term = setTimeout(() => { this.child.kill('SIGTERM') }, options.graceMs)
@@ -332,6 +331,8 @@ export class CliBackend implements ClaudeBackend {
   private readonly hookCommand: readonly string[]
   private readonly sessions = new Map<SessionKey, CliSession>()
   private readonly opening = new Map<SessionKey, Promise<CliSession>>()
+  /** Discards in progress, which a start of the same session waits for so it does not lose the directories it creates. */
+  private readonly discarding = new Map<SessionKey, Promise<void>>()
   private readonly transcripts = new Map<string, TranscriptEntry[]>()
   private readonly listeners = new Set<(event: BackendEvent) => void>()
   private readonly mcp = new McpHttpHost()
@@ -378,6 +379,13 @@ export class CliBackend implements ClaudeBackend {
     this.listeners.add(listener)
     return () => { this.listeners.delete(listener) }
   }
+  async discard(key: SessionKey): Promise<void> {
+    // A session that is ending is still listed while its `exited` event runs, which is where a discard usually comes from.
+    if (this.opening.has(key) || this.sessions.get(key)?.closing === false) return
+    const run = Promise.all([sessionCacheDir(key), sessionTmpDir(key, this.options.stateDir)].map(dir => rm(dir, { recursive: true, force: true }))).then(() => {})
+    this.discarding.set(key, run)
+    try { await run } finally { if (this.discarding.get(key) === run) this.discarding.delete(key) }
+  }
   async dispose(graceMs: number): Promise<void> {
     await Promise.allSettled([...this.opening.values()])
     await Promise.all([...this.sessions.values()].map(session => session.close({ graceMs })))
@@ -408,15 +416,16 @@ export class CliBackend implements ClaudeBackend {
     this.mcp.unregister(key)
   }
   private async start(spec: SessionSpec, tools: HostTool[], signal: AbortSignal): Promise<CliSession> {
-    const cacheDir = sessionCacheDir(spec.key)
-    const env = { ...spec.env, ...profileEnv(spec.profile), ...cacheEnv(cacheDir), ...this.configEnv }
+    await this.discarding.get(spec.key)?.catch(() => undefined)
+    const cacheDir = sessionCacheDir(spec.key), tmpDir = sessionTmpDir(spec.key, this.options.stateDir)
+    const env = { ...spec.env, ...profileEnv(spec.profile), ...cacheEnv(cacheDir), CLAUDE_CODE_TMPDIR: tmpDir, ...this.configEnv }
     const leaked = FORBIDDEN_ENV.filter(name => name in env)
     if (leaked.length) throw new Error(`the child environment must not contain ${leaked.join(', ')}`)
     await this.mcp.start()
     const name = safeName(spec.key)
     const files = { mcp: join(this.runDir, `${name}.mcp.json`), settings: join(this.runDir, `${name}.settings.json`), prompt: join(this.runDir, `${name}.prompt.md`) }
     const pluginDir = join(this.options.stateDir, 'plugins', name)
-    await Promise.all([mkdir(this.runDir, { recursive: true, mode: 0o700 }), mkdir(cacheDir, { recursive: true, mode: 0o700 })])
+    await Promise.all([this.runDir, cacheDir, tmpDir].map(dir => mkdir(dir, { recursive: true, mode: 0o700 })))
     const registration = this.mcp.register(spec.key, spec.role, tools)
     const resume = await this.hasConversation(sessionUuid(spec.key))
     const session = new CliSession(spec.key, this, spec, resume)
@@ -425,7 +434,8 @@ export class CliBackend implements ClaudeBackend {
         writeFile(files.mcp, JSON.stringify({ mcpServers: { [MCP_SERVER]: { type: 'http', url: registration.url, alwaysLoad: true } } }), { mode: 0o600 }),
         writeFile(files.settings, JSON.stringify(isolationSettings({ hookCommand: this.hookCommandLine(spec), cwd: spec.cwd, stateDir: this.options.stateDir,
           claudeConfigDir: this.configDir, denyRead: [...this.options.secretPaths ?? [], this.runDir], denyWrite: this.options.protectedPaths ?? [],
-          role: spec.role, cacheDir,
+          role: spec.role, cacheDir, ...this.options.attribution ? { attribution: true } : {},
+          ...this.options.agentSecretPaths ? { agentSecretPaths: this.options.agentSecretPaths } : {},
           ...this.options.allowedDomains ? { allowedDomains: this.options.allowedDomains } : {} })), { mode: 0o600 }),
         writeFile(files.prompt, spec.systemPrompt.text, { mode: 0o600 }),
         this.writeSkillsPlugin(pluginDir, spec.skillsDir),

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { CLI_COMMON_ARGS, CLI_ISOLATION_ARGS, DEFAULT_ALLOWED_DOMAINS, NO_WAIT_MAX_TIMEOUT_MS, ROUTER_PROFILE, WORKER_PROFILE, blockedCommandRules, cacheEnv, isolationSettings,
-  profileEnv, profileFor, readDenyRules, roleOptions, sessionCacheDir, withBlockedCommands } from '../src/backend/profiles.ts'
+  profileEnv, profileFor, readDenyRules, roleOptions, sessionCacheDir, sessionTmpDir, withBlockedCommands } from '../src/backend/profiles.ts'
 
 describe('profiles', () => {
   it('gives the worker the work tools and every host tool', () => {
@@ -140,13 +140,47 @@ describe('isolation settings', () => {
   it('allows the GitHub archive and release download hosts by default (NEW-8)', () => {
     expect(DEFAULT_ALLOWED_DOMAINS).toEqual(expect.arrayContaining(['codeload.github.com', 'objects.githubusercontent.com']))
   })
-  it('lets sandboxed commands write the session\'s package manager caches, where the env points npm, pip and Yarn (NEW-2, measured in docs/evidence/w5)', () => {
+  it('lets sandboxed commands write the session\'s package manager caches, where the env points npm, pnpm, pip, uv, Yarn and Go (NEW-2, R3-2, measured in docs/evidence/w5)', () => {
     const dir = sessionCacheDir('worker-t1')
     expect(dir).toBe(join(tmpdir(), 'claude-superagent-cache', 'worker-t1'))
-    expect(sessionCacheDir('worker-a/../b')).toBe(join(tmpdir(), 'claude-superagent-cache', 'worker-a_.._b'))
-    expect(cacheEnv(dir)).toEqual({ npm_config_cache: join(dir, 'npm'), PIP_CACHE_DIR: join(dir, 'pip'), YARN_CACHE_FOLDER: join(dir, 'yarn') })
+    expect(cacheEnv(dir)).toEqual({ npm_config_cache: join(dir, 'npm'), PIP_CACHE_DIR: join(dir, 'pip'), YARN_CACHE_FOLDER: join(dir, 'yarn'),
+      pnpm_config_store_dir: join(dir, 'pnpm', 'store'), pnpm_config_cache_dir: join(dir, 'pnpm', 'cache'), UV_CACHE_DIR: join(dir, 'uv'),
+      GOMODCACHE: join(dir, 'go', 'mod'), GOCACHE: join(dir, 'go', 'build') })
+    // Measured (w5): pnpm 11 reads only pnpm_config_*, and npm warns about an npm_config_store_dir. XDG_CACHE_HOME would also move
+    // corepack's cache, so corepack would download pnpm again in every session, which failed inside the sandbox. CARGO_HOME also holds
+    // cargo's configuration, credentials and installed binaries, so it stays the operator's (docs/006).
+    for (const name of ['XDG_CACHE_HOME', 'npm_config_store_dir', 'CARGO_HOME']) expect(cacheEnv(dir)).not.toHaveProperty(name)
     expect((isolationSettings({ ...BASE, cacheDir: dir }) as any).sandbox.filesystem.allowWrite).toEqual([dir])
     expect((isolationSettings(BASE) as any).sandbox.filesystem).not.toHaveProperty('allowWrite')
+  })
+  it('names a session\'s cache directory like its run files: the key when plainly safe, else sanitised with a hash, so keys never share one (R3-4)', () => {
+    const root = join(tmpdir(), 'claude-superagent-cache')
+    expect(sessionCacheDir('worker-a/../b')).toMatch(new RegExp(`^${root}/worker-a_\\.\\._b\\+[0-9a-f]{8}$`))
+    const alike = ['worker-a/b', 'worker-a_b', 'worker-a:b', 'Worker-A_b', 'worker-A_b'].map(sessionCacheDir)
+    expect(new Set(alike.map(dir => dir.toLowerCase())).size).toBe(alike.length)
+    for (const dir of alike) expect(dir.startsWith(`${root}/`)).toBe(true)
+  })
+  it('gives each session a short temporary root of its own for CLAUDE_CODE_TMPDIR, so its sandbox does not share /tmp/claude-<uid> (R3-5)', () => {
+    const dir = sessionTmpDir('worker-t1', '/srv/state')
+    // A 25-character override kept its own $TMPDIR on 2.1.341, a 43-character one fell back to the shared /tmp/claude-<uid> (w5).
+    expect(dir).toMatch(/^\/tmp\/csa-[0-9a-f]{12}$/)
+    expect(dir.length).toBeLessThanOrEqual(25)
+    expect(sessionTmpDir('worker-t1', '/srv/state')).toBe(dir)
+    expect(new Set([dir, sessionTmpDir('worker-t2', '/srv/state'), sessionTmpDir('worker-t1', '/srv/other')]).size).toBe(3)
+  })
+  it('turns off Claude Code\'s commit trailer and PR attribution unless the configuration turns them on (E2E: the bot account authors the work)', () => {
+    expect((isolationSettings(BASE) as any).attribution).toBe(false)
+    expect((isolationSettings({ ...BASE, attribution: false }) as any).attribution).toBe(false)
+    expect(isolationSettings({ ...BASE, attribution: true })).not.toHaveProperty('attribution')
+  })
+  it('takes the agent\'s credential directories from the configuration instead of the built-in two, plus GH_CONFIG_DIR and LARKSUITE_CLI_CONFIG_DIR (R3-6)', () => {
+    const configured = ['/srv/agent/gh-config', '/srv/agent/lark']
+    const router = isolationSettings({ ...BASE, cwd: '/srv/state/router-cwd', role: 'orchestrator', agentSecretPaths: configured, env: { GH_CONFIG_DIR: '/srv/agent/gh2' } }) as any
+    for (const path of [...configured, '/srv/agent/gh2']) {
+      expect(router.sandbox.filesystem.denyRead).toContain(path)
+      expect(router.permissions.deny).toEqual(expect.arrayContaining([`Read(/${path})`]))
+    }
+    expect(JSON.stringify(router)).not.toContain('/home/u/.config/gh-agent')
   })
   it('denies every session\'s Read tool the agent\'s gh and lark-cli credentials, and the orchestrator\'s sandbox too; a worker\'s gh and git push still read them', () => {
     const env = { GH_CONFIG_DIR: '/srv/agent/gh', LARKSUITE_CLI_CONFIG_DIR: 'relative/ignored' }

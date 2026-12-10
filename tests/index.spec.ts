@@ -32,7 +32,7 @@ vi.mock('../src/backend/sdk.ts', () => ({ SdkBackend: class {
 vi.mock('../src/sources/github.ts', () => ({ register: () => { made.sources.push('github'); return async () => {} } }))
 vi.mock('../src/sources/feishu.ts', () => ({ register: () => { made.sources.push('feishu'); return async () => {} } }))
 const { main, INSTALL_DIR } = await import('../src/main.ts')
-const { DEFAULT_ALLOWED_DOMAINS } = await import('../src/backend/profiles.ts')
+const { DEFAULT_ALLOWED_DOMAINS, defaultAgentSecretPaths } = await import('../src/backend/profiles.ts')
 
 let directory: string
 let file: string
@@ -68,7 +68,7 @@ it('wires the CLI backend on claudePath, the configured role models, and the Fei
   const { exit } = await started()
   // The configuration file is a secret, and it and the installation (whose hook runs unsandboxed on every Bash call) are not writable (C1, H2).
   expect(made.backends.map(backend => backend.options)).toEqual([{ stateDir: join(directory, 'state'), command: ['/opt/claude/bin/claude'], idleTtlMs: 120000,
-    secretPaths: [file], protectedPaths: [INSTALL_DIR, file], allowedDomains: [...DEFAULT_ALLOWED_DOMAINS] }])
+    secretPaths: [file], protectedPaths: [INSTALL_DIR, file], allowedDomains: [...DEFAULT_ALLOWED_DOMAINS], agentSecretPaths: defaultAgentSecretPaths(), attribution: false }])
   const { options } = made.runtimes.at(-1)!
   expect(options).toMatchObject({ claude: ['/opt/claude/bin/claude'], logger: console })
   expect(options.models!()).toEqual({ orchestrator: 'haiku', worker: 'sonnet' })
@@ -80,9 +80,9 @@ it('wires the CLI backend on claudePath, the configured role models, and the Fei
 })
 
 it('passes the isolation section to the CLI backend: extra secret paths and the host allowlist', async () => {
-  write({ isolation: { extraDenyPaths: ['/srv/keys'], allowedDomains: ['github.com'] } })
+  write({ isolation: { extraDenyPaths: ['/srv/keys'], allowedDomains: ['github.com'], agentSecretPaths: ['/srv/agent/gh'] }, attribution: true })
   const { exit } = await started()
-  expect(made.backends[0]!.options).toMatchObject({ secretPaths: [file, '/srv/keys'], allowedDomains: ['github.com'] })
+  expect(made.backends[0]!.options).toMatchObject({ secretPaths: [file, '/srv/keys'], allowedDomains: ['github.com'], agentSecretPaths: ['/srv/agent/gh'], attribution: true })
   process.emit('SIGTERM')
   expect(await exit).toBe(0)
 })
@@ -91,7 +91,8 @@ it('gives the SDK backend the same isolation settings', async () => {
   write({ backend: 'sdk', isolation: { extraDenyPaths: ['/srv/keys'] } })
   const { exit } = await started()
   expect(made.sdkBackends.map(backend => backend.options)).toEqual([{ isolation: { stateDir: join(directory, 'state'), claudeConfigDir: expect.any(String),
-    denyRead: [file, '/srv/keys', join(directory, 'state', 'run')], denyWrite: [INSTALL_DIR, file], allowedDomains: [...DEFAULT_ALLOWED_DOMAINS] } }])
+    denyRead: [file, '/srv/keys', join(directory, 'state', 'run')], denyWrite: [INSTALL_DIR, file], allowedDomains: [...DEFAULT_ALLOWED_DOMAINS],
+    agentSecretPaths: defaultAgentSecretPaths(), attribution: false } }])
   process.emit('SIGTERM')
   expect(await exit).toBe(0)
 })
