@@ -1,9 +1,9 @@
 import { mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { DEFAULT_ALLOWED_DOMAINS, defaultAgentSecretPaths } from '../src/backend/profiles.ts'
-import { loadConfig, parseConfig, watchConfig } from '../src/config.ts'
+import { configPath, loadConfig, parseConfig, watchConfig } from '../src/config.ts'
 
 let dir: string
 let file: string
@@ -45,6 +45,12 @@ describe('configuration file', () => {
       { allowedDomains: ['*'] }, { allowedDomains: ['[::1]'] }, { allowedDomains: ['app.localhost'] }, { allowedDomains: ['0.0.0.0'] }, { allowedDomains: ['http://github.com'] }, { secretPaths: [] },
       { agentSecretPaths: ['relative'] }])
       expect(() => parseConfig({ isolation: bad }), JSON.stringify(bad)).toThrow(/isolation/)
+  })
+  it('refuses agent secret paths that equal, contain or lie inside a default deny path, an extra deny path or the configuration file (BB-1)', () => {
+    const home = homedir()
+    for (const bad of [{ agentSecretPaths: [join(home, '.config', 'gh')] }, { agentSecretPaths: [join(home, '.ssh', 'x')] }, { agentSecretPaths: [home] },
+      { agentSecretPaths: [configPath()] }, { extraDenyPaths: ['/srv/keys'], agentSecretPaths: ['/srv/keys/gh'] }, { extraDenyPaths: ['/srv/keys/gh'], agentSecretPaths: ['/srv/keys'] }])
+      expect(() => parseConfig({ isolation: bad }), JSON.stringify(bad)).toThrow(/agentSecretPaths/)
   })
   it('leaves Claude Code\'s commit and PR attribution off unless turned on', () => {
     expect(parseConfig({}).attribution).toBe(false)

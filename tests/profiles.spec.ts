@@ -2,7 +2,7 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { CLI_COMMON_ARGS, CLI_ISOLATION_ARGS, DEFAULT_ALLOWED_DOMAINS, NO_WAIT_MAX_TIMEOUT_MS, ROUTER_PROFILE, WORKER_PROFILE, blockedCommandRules, cacheEnv, isolationSettings,
   profileEnv, profileFor, readDenyRules, roleOptions, sessionCacheDir, sessionTmpDir, withBlockedCommands } from '../src/backend/profiles.ts'
 
@@ -181,6 +181,16 @@ describe('isolation settings', () => {
       expect(router.permissions.deny).toEqual(expect.arrayContaining([`Read(/${path})`]))
     }
     expect(JSON.stringify(router)).not.toContain('/home/u/.config/gh-agent')
+  })
+  it('keeps an agent credential path that equals, contains or lies inside a default or extra deny path out of allowRead, with a warning (BB-1)', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const env = { GH_CONFIG_DIR: '/home/u/.config/gh', LARKSUITE_CLI_CONFIG_DIR: '/srv/extra/inner' }
+      const worker = isolationSettings({ ...BASE, denyRead: ['/srv/extra'], agentSecretPaths: ['/home/u/.ssh/agent', '/home/u', '/srv/agent/ok'], env }) as any
+      expect(worker.sandbox.filesystem.allowRead).toContain('/srv/agent/ok')
+      for (const path of ['/home/u/.config/gh', '/home/u/.ssh/agent', '/home/u', '/srv/extra/inner']) expect(worker.sandbox.filesystem.allowRead, path).not.toContain(path)
+      expect(warn).toHaveBeenCalledTimes(4)
+    } finally { warn.mockRestore() }
   })
   it('denies every session\'s Read tool the agent\'s gh and lark-cli credentials, and the orchestrator\'s sandbox too; a worker\'s gh and git push still read them', () => {
     const env = { GH_CONFIG_DIR: '/srv/agent/gh', LARKSUITE_CLI_CONFIG_DIR: 'relative/ignored' }

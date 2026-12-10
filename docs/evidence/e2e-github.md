@@ -111,7 +111,6 @@ PR: https://github.com/doublesilver/superagent-e2e/pull/2, https://github.com/do
 - 티켓 간 쓰기 격리(배치가 샌드박스 공용 쓰기 영역 안이었음). 이 항목은 `w5-sandbox-writes.md`가 따로 다룹니다.
 - 리뷰 피드백 처리, CI 처리, 자동 머지, 공동 작성자 트레일러 재작성 흐름: PR을 머지하지 않고 리뷰도 남기지 않았습니다.
 - Feishu 소스.
-- `enableWeakerNetworkIsolation`이 2.1.317(최소 지원 버전)부터 있는지: 2.1.341에서만 확인했습니다.
 - trustd를 통한 유출 경로의 실제 크기.
 
 ---
@@ -201,4 +200,3 @@ PR: https://github.com/doublesilver/superagent-e2e/pull/6 (열어 둠, 미머지
 - 소스 클론의 `gc`·prune과 `--shared` 클론의 객체 유실, 티켓 종료 후 `refs/claude-superagent/<ticket>` 정리.
 - 쓰기 격리 자체: 작업 폴더가 공용 쓰기 영역 밖으로 옮겨졌지만 쓰기 차단을 시험하는 입력은 넣지 않았습니다(`w5-sandbox-writes.md`).
 - 전용 `superagent` 사용자, launchd 기동, Feishu, 리뷰·CI·자동 머지 처리는 Run 1과 같이 미검증입니다.
-- 이 수정이 Claude Code 2.1.317(최소 지원)에서도 같은지: 2.1.341에서만 확인했습니다.

@@ -1,17 +1,17 @@
 /** CliBackend against fake-claude (a replaying stand-in for `claude -p`), the stream-json translator on recorded frames, and the Bash hook. */
 import { spawn, spawnSync } from 'node:child_process'
 import { getEventListeners } from 'node:events'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { CliBackend, TRANSCRIPT_MEMORY, type CliBackendOptions } from '../src/backend/cli.ts'
 import { classify } from '../src/backend/errors.ts'
 import type { TurnScript } from '../src/backend/fake.ts'
 import { decideBash, hookOutput, parseHookArgs } from '../src/backend/hook-bash.ts'
 import { messageUuid, sessionUuid } from '../src/backend/ids.ts'
-import { NO_WAIT_MAX_TIMEOUT_MS, ROUTER_PROFILE, WORKER_PROFILE, cacheEnv, sessionCacheDir, sessionTmpDir } from '../src/backend/profiles.ts'
+import { NO_WAIT_MAX_TIMEOUT_MS, ROUTER_PROFILE, WORKER_PROFILE, cacheEnv, preparePrivateDir, sessionCacheDir, sessionTmpDir } from '../src/backend/profiles.ts'
 import { parseFrame, StreamTranslator, type Frame, type Signal } from '../src/backend/stream-json.ts'
 import type { BackendEvent, OutboundMessage } from '../src/backend/types.ts'
 import { deferred, sleep, waitUntil } from './fixtures/async.ts'
@@ -557,5 +557,32 @@ describe('Bash hook', () => {
     const denied = run(event({ command: 'sleep 9' }), '--cap-ms', '5000', '--no-wait')
     expect(JSON.parse(denied.stdout).hookSpecificOutput).toMatchObject({ permissionDecision: 'deny', permissionDecisionReason: expect.stringContaining('sleep') })
     expect(run(event({}, 'Read')).stdout).toBe('')
+  })
+})
+
+let privateDir: string
+beforeEach(() => { privateDir = mkdtempSync(join(tmpdir(), 'private-dir-')) })
+afterEach(() => { rmSync(privateDir, { recursive: true, force: true }) })
+
+describe('preparePrivateDir', () => {
+  it('creates a 0700 directory and accepts it again', () => {
+    const target = join(privateDir, 'a')
+    preparePrivateDir(target)
+    expect(statSync(target).mode & 0o777).toBe(0o700)
+    expect(() => preparePrivateDir(target)).not.toThrow()
+  })
+  it('refuses a pre-existing directory that others can enter', () => {
+    const target = join(privateDir, 'a')
+    mkdirSync(target); chmodSync(target, 0o755)
+    expect(() => preparePrivateDir(target)).toThrow(/mode/)
+  })
+  it('refuses a symlink, even to a private directory', () => {
+    mkdirSync(join(privateDir, 'real'), { mode: 0o700 })
+    symlinkSync(join(privateDir, 'real'), join(privateDir, 'link'))
+    expect(() => preparePrivateDir(join(privateDir, 'link'))).toThrow(/symlink|not a directory/)
+  })
+  it('refuses a directory owned by someone else', () => {
+    const target = join(privateDir, 'a')
+    expect(() => preparePrivateDir(target, (process.getuid?.() ?? 0) + 1)).toThrow(/owned/)
   })
 })

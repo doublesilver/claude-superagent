@@ -26,7 +26,7 @@ dscl . -list /Users | grep -x superagent
 launchctl print "gui/$(id -u)/kr.ingstory.claude-superagent" >/dev/null 2>&1 && echo loaded
 ```
 
-- **Prerequisites:** Node.js 22.19+ or 24+, pnpm, git 2.32+, Python 3.8+, GitHub CLI 2.48+, and Claude Code 2.1.317+ signed in. A missing one becomes an item of the plan, not a question.
+- **Prerequisites:** Node.js 22.19+ or 24+, pnpm, git 2.32+, Python 3.8+, GitHub CLI 2.48+, and Claude Code 2.1.341+ signed in. A missing one becomes an item of the plan, not a question.
 - **Who you run as:** if `id -un` is not `superagent`, the dedicated macOS user does not exist or is not the current user. Everything in the plan runs as `superagent`; creating the user and logging it in once are operator steps (see "The dedicated user" in `docs/006-deployment.md`).
 - **Operator login:** the `gh api user` result is the operator's own GitHub login, used as the recommendation in question 5.
 - **Existing setup:** `loaded` or an existing `~/.config/claude-superagent/config.json` is an earlier setup: ask whether to continue it, keep its configuration, and read Upgrade in `docs/006-deployment.md`.

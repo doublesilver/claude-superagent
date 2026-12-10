@@ -181,6 +181,14 @@ describe('ticket directory check', () => {
     writeFileSync(join(dir, 'repo', '.git', 'config'), '[core\n')
     await expect(check('repo')).rejects.toThrow(/bad config/)
   })
+  it('refuses a linked worktree (`.git` is a file) and points at `git clone --shared`', async () => {
+    await git('init', '-q', 'repo')
+    writeFileSync(join(dir, 'repo', 'f'), 'x')
+    await git('-C', 'repo', 'add', 'f')
+    await git('-C', 'repo', '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'x')
+    await git('-C', 'repo', 'worktree', 'add', '-q', join(dir, 'tree'))
+    await expect(check('tree')).rejects.toThrow('git clone --shared')
+  })
   it('reports a failed command\'s exit status', async () => {
     const failing = ['sh', '-c', 'echo nope >&2; exit 3']
     const error = await runAsWorker(subprocess(join(dir, 'global')), failing, dir, signal).catch((e: unknown) => e)

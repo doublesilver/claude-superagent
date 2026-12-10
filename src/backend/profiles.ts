@@ -3,7 +3,7 @@
  * and the CLI isolation flags measured in the W0 spike (docs/evidence/w0-claude-flags.md; `W0 #n` below refers to its items).
  */
 import { createHash } from 'node:crypto'
-import { readdirSync } from 'node:fs'
+import { lstatSync, mkdirSync, readdirSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { mcpToolName } from './host-tools.ts'
@@ -99,6 +99,10 @@ export const DEFAULT_ALLOWED_DOMAINS: readonly string[] = ['github.com', 'api.gi
  * (`GH_CONFIG_DIR`, `LARKSUITE_CLI_CONFIG_DIR`, docs/006), so the operator's defaults `~/.config/gh` and `~/.lark-cli` are denied.
  */
 const HOME_SECRETS = ['.config/gh', '.lark-cli', '.ssh', '.aws', '.config/claude', '.gnupg', '.netrc', '.git-credentials']
+/** The default deny paths under `home` that a worker must never read: the operator's own credentials. */
+export const homeSecretPaths = (home: string = homedir()): string[] => HOME_SECRETS.map(name => join(home, name))
+/** Whether `path` equals, contains or lies inside any of `denied`: opening it for reads would reopen a denied path. */
+export const overlapsDenied = (path: string, denied: readonly string[]): boolean => denied.some(deny => within(path, deny) || within(deny, path))
 /**
  * The agent's own gh and lark-cli credentials (docs/006): a worker's sandboxed `gh`, `git push` and `lark-cli` read them, so only the
  * Read tool is denied them there; the orchestrator leaves CLI reads to workers (prompts/cli.md), so its sandbox is denied them too.
@@ -123,6 +127,17 @@ export const sessionCacheDir = (key: string): string => join(tmpdir(), 'claude-s
  */
 export const sessionTmpDir = (key: string, stateDir: string): string =>
   `/tmp/csa-${createHash('sha256').update(JSON.stringify([process.getuid?.() ?? 0, stateDir, key])).digest('hex').slice(0, 12)}`
+/**
+ * Creates `dir` (mode 0700) and refuses one that is not the process's own private directory: `/tmp/csa-<hash>` is predictable, so
+ * another local user may have created it, or planted a symlink there, first. `uid` is a parameter so the owner check can be tested.
+ */
+export const preparePrivateDir = (dir: string, uid: number | undefined = process.getuid?.()): void => {
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const info = lstatSync(dir)
+  if (!info.isDirectory()) throw new Error(`${dir} is a symlink or not a directory; remove it and start the session again`)
+  if (uid !== undefined && info.uid !== uid) throw new Error(`${dir} is owned by uid ${info.uid}, not ${uid}; another user created it first`)
+  if (info.mode & 0o077) throw new Error(`${dir} has mode ${(info.mode & 0o777).toString(8)}, which lets other users in; remove it and start the session again`)
+}
 /**
  * The variables that point npm, pnpm, pip, uv, Yarn and Go at `dir` (`sessionCacheDir`), measured in docs/evidence/w5-sandbox-writes.md.
  * pnpm 11 reads only `pnpm_config_*`. `XDG_CACHE_HOME` is not set: it would also move corepack's cache, so corepack would fetch pnpm
@@ -211,8 +226,13 @@ export function isolationSettings(options: IsolationOptions): Record<string, unk
   const readable = new Set(STATE_READABLE.map(name => join(stateDir, name)))
   const secrets = [...HOME_SECRETS.map(name => join(home, name)), join(options.claudeConfigDir, '.credentials*'), join(stateDir, 'run')]
   const env = options.env ?? process.env
+  // A credential path that overlaps a deny path would reopen the operator's own credentials to the worker (allowRead beats denyRead).
   const agentSecrets = [...new Set([...options.agentSecretPaths ?? defaultAgentSecretPaths(home),
-    ...[env.GH_CONFIG_DIR, env.LARKSUITE_CLI_CONFIG_DIR].filter((path): path is string => !!path && isAbsolute(path))])]
+    ...[env.GH_CONFIG_DIR, env.LARKSUITE_CLI_CONFIG_DIR].filter((path): path is string => !!path && isAbsolute(path))])].filter(path => {
+    if (!overlapsDenied(path, [...secrets, ...options.denyRead ?? []])) return true
+    console.warn(`claude-superagent leaves ${path} out of the agent's credential paths: it overlaps a path sessions may not read`)
+    return false
+  })
   const router = options.role === 'orchestrator'
   const denyRead = [...new Set([...secrets, ...router ? agentSecrets : [], ...options.denyRead ?? []])]
   const denyWrite = [...new Set([...fenced, ...options.denyWrite ?? [], join(home, 'Library', 'LaunchAgents'),

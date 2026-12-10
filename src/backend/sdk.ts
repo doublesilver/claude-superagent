@@ -7,7 +7,7 @@ import { toBackendError } from './errors.ts'
 import { noWaitRefusal } from './bash-guard.ts'
 import { MCP_SERVER, toRawShape, toolContent } from './host-tools.ts'
 import { sessionUuid } from './ids.ts'
-import { cacheEnv, isolationSettings, profileEnv, roleOptions, sessionCacheDir, sessionTmpDir, type IsolationOptions } from './profiles.ts'
+import { cacheEnv, isolationSettings, preparePrivateDir, profileEnv, roleOptions, sessionCacheDir, sessionTmpDir, type IsolationOptions } from './profiles.ts'
 import type { BackendError, BackendEvent, ClaudeBackend, HostTool, OutboundMessage, SessionHandle, SessionKey, SessionSpec, TaskInfo, ToolProfile,
   TranscriptEntry, TurnResult } from './types.ts'
 
@@ -157,7 +157,8 @@ class SdkSession implements SessionHandle {
     const { spec } = this
     const { profile } = spec
     const cacheDir = sessionCacheDir(spec.key), tmpDir = this.owner.tmpDir(spec.key)
-    for (const dir of [cacheDir, tmpDir]) mkdirSync(dir, { recursive: true, mode: 0o700 })
+    mkdirSync(cacheDir, { recursive: true, mode: 0o700 })
+    preparePrivateDir(tmpDir)
     const server = tools.length ? { alwaysLoad: true, ...createSdkMcpServer({ name: MCP_SERVER, alwaysLoad: true, tools: tools.map(hostTool => tool(hostTool.name, hostTool.description,
       toRawShape(hostTool), async args => {
         try {

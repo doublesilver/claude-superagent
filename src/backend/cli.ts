@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url'
 import { toBackendError } from './errors.ts'
 import { MCP_SERVER } from './host-tools.ts'
 import { McpHttpHost } from './mcp-http.ts'
-import { CLI_COMMON_ARGS, CLI_ISOLATION_ARGS, NO_WAIT_MAX_TIMEOUT_MS, cacheEnv, isolationSettings, profileEnv, safeName, sessionCacheDir, sessionTmpDir } from './profiles.ts'
+import { CLI_COMMON_ARGS, CLI_ISOLATION_ARGS, NO_WAIT_MAX_TIMEOUT_MS, cacheEnv, isolationSettings, preparePrivateDir, profileEnv, safeName, sessionCacheDir, sessionTmpDir } from './profiles.ts'
 import { parseFrame, StreamTranslator, type Signal } from './stream-json.ts'
 import { sessionUuid } from './ids.ts'
 import type { BackendError, BackendEvent, ClaudeBackend, HostTool, OutboundMessage, SessionHandle, SessionKey, SessionSpec, TaskInfo,
@@ -425,7 +425,8 @@ export class CliBackend implements ClaudeBackend {
     const name = safeName(spec.key)
     const files = { mcp: join(this.runDir, `${name}.mcp.json`), settings: join(this.runDir, `${name}.settings.json`), prompt: join(this.runDir, `${name}.prompt.md`) }
     const pluginDir = join(this.options.stateDir, 'plugins', name)
-    await Promise.all([this.runDir, cacheDir, tmpDir].map(dir => mkdir(dir, { recursive: true, mode: 0o700 })))
+    await Promise.all([this.runDir, cacheDir].map(dir => mkdir(dir, { recursive: true, mode: 0o700 })))
+    preparePrivateDir(tmpDir)
     const registration = this.mcp.register(spec.key, spec.role, tools)
     const resume = await this.hasConversation(sessionUuid(spec.key))
     const session = new CliSession(spec.key, this, spec, resume)

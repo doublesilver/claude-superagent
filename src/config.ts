@@ -3,7 +3,7 @@ import { readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { z } from 'zod'
-import { DEFAULT_ALLOWED_DOMAINS, defaultAgentSecretPaths } from './backend/profiles.ts'
+import { DEFAULT_ALLOWED_DOMAINS, defaultAgentSecretPaths, homeSecretPaths, overlapsDenied } from './backend/profiles.ts'
 import { LIMITS } from './limits.ts'
 
 /** A value read on each use, so a changed configuration applies without a restart. */
@@ -38,7 +38,12 @@ export const ConfigSchema = z.strictObject({
     allowedDomains: z.array(domain).default([...DEFAULT_ALLOWED_DOMAINS]),
     /** The agent's own gh and lark-cli credential directories: every Read tool and the main Session's shell are denied them; a worker's shell reads them. */
     agentSecretPaths: z.array(absolute).default(() => defaultAgentSecretPaths()),
-  }).prefault({}),
+  }).prefault({}).superRefine((isolation, context) => {
+    // The agent's credential paths are re-opened to workers, so none may overlap what the operator keeps denied.
+    const denied = [...homeSecretPaths(), ...isolation.extraDenyPaths, configPath()]
+    for (const path of isolation.agentSecretPaths)
+      if (overlapsDenied(path, denied)) context.addIssue({ code: 'custom', path: ['agentSecretPaths'], message: `${path} equals, contains or lies inside a path that is denied to sessions` })
+  }),
   /** Whether Claude Code adds its Co-Authored-By trailer and pull request attribution to the agent's commits and PRs. Read at startup. */
   attribution: z.boolean().default(false),
 })

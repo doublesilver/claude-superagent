@@ -1677,7 +1677,7 @@ it('waits for setup while Claude Code does not run or is older than it needs, an
   expect(await start(new Error('spawn claude ENOENT'))).toMatchObject({ place: 'deployment', code: 'claudeMissing', values: { command: 'claude' } })
   expect(runtime.configured()).toBe(false)
   // 2.1.316 has blockWritesOutsideWorkingDirectories (2.1.314) but treats Write(*)/Edit(*) as the bare names, which approve any path (NEW-1).
-  expect(await start('2.1.316 (Claude Code)\n')).toMatchObject({ place: 'deployment', code: 'claudeTooOld', values: { version: '2.1.316', minimum: '2.1.317' } })
+  expect(await start('2.1.340 (Claude Code)\n')).toMatchObject({ place: 'deployment', code: 'claudeTooOld', values: { version: '2.1.340', minimum: '2.1.341' } })
   expect(await start(`${CLAUDE_MINIMUM} (Claude Code)\n`)).toBeUndefined()
   expect(runtime.configured()).toBe(true)
   expect(await start('2.2.0 (Claude Code)\n')).toBeUndefined()

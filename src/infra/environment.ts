@@ -154,6 +154,9 @@ export async function verifyEnvironment(deployment: Pick<Deployment, 'github' | 
  * keys, which the agent's git would read from the repository's own config and act on.
  */
 export async function verifyDirectory(directory: string, subprocess: Subprocess, signal: AbortSignal): Promise<void> {
+  // A linked worktree's `.git` is a file; its shared `.git` is writable from the sandbox (docs/006).
+  if (await lstat(join(directory, '.git')).then(info => info.isFile(), () => false))
+    throw new Error(`${directory} is a linked git worktree; change the prepare command to \`git clone --shared\` so each Ticket has its own clone (docs/006-deployment.md).`)
   const keys = ['git', 'config', '-z', '--show-scope', '--get-regexp', '^(credential\\..*|http\\..*extraheader)$']
   // `git config --get-regexp` exits with code 1 when no keys match.
   const output = await runAsWorker(subprocess, keys, directory, AbortSignal.any([signal, AbortSignal.timeout(60_000)]))
