@@ -102,7 +102,7 @@ it('drops a delivery whose ticket a person stopped while it waited for the worke
 
 it('runs prepare commands in the background, side by side, while accepts, intake and passes go on', async () => {
   const settings = h.runtime.store.settings()
-  h.runtime.store.saveSettings({ ...settings, executor: { ...settings.executor, prepare: 'git -C /srv/widgets worktree add "$DSH_SUPERAGENT_DIR"' } })
+  h.runtime.store.saveSettings({ ...settings, executor: { ...settings.executor, prepare: 'git -C /srv/widgets worktree add "$SUPERAGENT_DIR"' } })
   const prepare = deferred()
   h.hooks.prepare = prepare.promise
   const prepares = () => h.subprocess.spawn.mock.calls.filter(([spec]) => spec.argv[0] === 'sh').length
@@ -595,7 +595,7 @@ describe('a worker whose work runs in the background', () => {
     await h.runtime.idle()
     expect(reports()).toBe(reported)
   })
-  it('keeps the end of a job left to a person from waking its worker once dsh-superagent stopped its workers', async () => {
+  it('keeps the end of a job left to a person from waking its worker once claude-superagent stopped its workers', async () => {
     const one = await handsOff({ state: 'blocked', summary: 'Which color?' })
     const handle = h.handles.get(one.sessionId)!, closes = vi.spyOn(handle, 'close')
     const server = startJob(one.sessionId, 'server', 'pnpm dev')
@@ -610,7 +610,7 @@ describe('a worker whose work runs in the background', () => {
     expect(handle.status()).toBe('closed')
     expect(h.deliveries.mock.calls.filter(([call]) => call.sessionId === one.sessionId).length).toBe(woken)
   })
-  it('stops every worker\'s jobs and subagents when dsh-superagent stops', async () => {
+  it('stops every worker\'s jobs and subagents when claude-superagent stops', async () => {
     const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
     const handle = h.handles.get(one.sessionId)!, closes = vi.spyOn(handle, 'close')
     startJob(one.sessionId); startAgent(one.sessionId)

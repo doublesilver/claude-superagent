@@ -104,7 +104,7 @@ it('writes a schema 10 database in its current shape once, so nothing reads an o
   expect(settings.sources.github!.config).not.toHaveProperty('mergeCli')
   expect(settings.policy.rules[0]).not.toHaveProperty('visual')
   expect(settings.executor).not.toHaveProperty('reviewer')
-  expect(settings.executor.prepare).toBe('echo $DSH_SUPERAGENT_DIR')
+  expect(settings.executor.prepare).toBe('echo $SUPERAGENT_DIR')
   // The current settings are the newest revision, which the migration saved, since the newest saved one differs from them.
   const [current, , second, first] = store.settingsHistory()
   expect(current).toMatchObject({ revision: 4, source: 'internal', settings })
@@ -112,7 +112,7 @@ it('writes a schema 10 database in its current shape once, so nothing reads an o
   expect(first).toMatchObject({ source: 'panel', settings: { sources: { feishu: { config: { chats: [{ chatId: 'oc_team', listen: 'mentions' }] } } } } })
   expect(second).toMatchObject({ source: 'tool', settings: { sources: { 'github-issue': { enabled: true } } } })
   expect(store.get('prompt-version:1')).toMatchObject({ legacy: { config: { guides: { release: 'Use guide/github and dsh-tag-feishu.' } } },
-    config: { skills: { release: 'Use the github section and dsh-superagent-feishu.' } } })
+    config: { skills: { release: 'Use the github section and superagent-feishu.' } } })
   // An invalid historical prompt version keeps its raw value under legacy and falls back to the preceding version's config.
   expect(store.get('prompt-version:2')).toMatchObject({ legacy: { config: { communication: 1 } }, config: store.get<{ config: object }>('prompt-version:1')!.config })
   expect(store.get('settings-version:3')).toMatchObject({ source: 'panel', settings: { executor: { maxWorkers: 'many' } } })
@@ -202,7 +202,7 @@ it('changes nothing when one step fails: the database stays at schema 10 as it w
     updatedAt: '2', mandate: mandate({ via: 'listed' }), meta: { sourceTriggerId: 'trig-1', workspace: '/w/fix-1' } }
   // The current settings must validate; an invalid value aborts the migration transaction.
   schema10(path, { settings: { executor: { maxWorkers: 'many' } } }, { ticket: [ticket] })
-  expect(() => new Store(path)).toThrow(/^The orchestrator database is unchanged at schema 10: its migration to schema 11 failed: the settings: /)
+  expect(() => new Store(path)).toThrow(/^The orchestrator database is unchanged at schema 10: its migration to schema 12 failed: the settings: /)
   const db = new DatabaseSync(path)
   expect(db.prepare("SELECT value FROM kv WHERE key='schema'").get()).toEqual({ value: '10' })
   expect(JSON.parse(String(db.prepare("SELECT value FROM ticket WHERE id='t1'").get()!.value))).toMatchObject({ meta: { workspace: '/w/fix-1' } })
@@ -249,7 +249,7 @@ it('writes a prompt version saved before the team sections in them, keeping its 
   expect(config.delivery).not.toContain('fewer than 200 lines')
   // Guides that are now fixed or built-in are gone; the team's own skills stay, in current names.
   expect(Object.keys(config.skills)).toEqual(['identities', 'notes'])
-  expect(config.skills.notes).toBe('Call orchestrator_route (kind accept) with trigger_id, read trigger/<id>, follow the work section and skill dsh-superagent-release, load dsh-superagent-github, cd "$DSH_SUPERAGENT_DIR".')
+  expect(config.skills.notes).toBe('Call orchestrator_route (kind accept) with trigger_id, read trigger/<id>, follow the work section and skill superagent-release, load superagent-github, cd "$SUPERAGENT_DIR".')
   const prompt = composePrompt(config, 'orchestrator')
   expect(prompt).not.toContain('Legacy orchestrator')
   expect(prompt).toContain(masterPrompt)
@@ -265,8 +265,8 @@ it('writes saved team sections and skills under current names: earlier project n
       routing: 'Accept with orchestrator_ticket_accept; stop with orchestrator_ticket_stop, never orchestrator_trigger_ignore.' } }
   const store = opened({ 'prompt-version:1': { revision: 1, previousRevision: 0, savedAt: '', source: 'web', config }, 'prompt-revision': 1, 'prompt-settings-text': 1 })
   const { config: current } = new Prompts(store, () => 100000, () => undefined, () => true).current()
-  expect(current.delivery).toBe('Merge with --repo $DSH_SUPERAGENT_GITHUB_REPOSITORY.')
-  expect(current.skills.notes).toBe('Load dsh-superagent-github; cd "$DSH_SUPERAGENT_DIR". List with orchestrator_read tickets, then orchestrator_read ticket/<id>.')
+  expect(current.delivery).toBe('Merge with --repo $SUPERAGENT_GITHUB_REPOSITORY.')
+  expect(current.skills.notes).toBe('Load superagent-github; cd "$SUPERAGENT_DIR". List with orchestrator_read tickets, then orchestrator_read ticket/<id>.')
   // The four routing tools are one.
   expect(current.skills.routing).toBe('Accept with orchestrator_route (kind accept); stop with orchestrator_route (kind stop), never orchestrator_route (kind ignore).')
   store.close()
@@ -475,7 +475,7 @@ it('names the ticket it stopped at when a ticket does not read, and leaves the d
   const path = join(directory, 'db.sqlite')
   const { inputs: _inputs, ...broken } = ticket10('t9')
   schema10(path, {}, { ticket: [broken] })
-  expect(() => new Store(path)).toThrow(/^The orchestrator database is unchanged at schema 10: its migration to schema 11 failed: ticket t9: /)
+  expect(() => new Store(path)).toThrow(/^The orchestrator database is unchanged at schema 10: its migration to schema 12 failed: ticket t9: /)
   const db = new DatabaseSync(path)
   expect(db.prepare("SELECT value FROM kv WHERE key='schema'").get()).toEqual({ value: '10' })
   expect(JSON.parse(String(db.prepare("SELECT value FROM ticket WHERE id='t9'").get()!.value))).toEqual(broken)
@@ -536,4 +536,40 @@ it('delivers the candidate of an Eval in progress at the upgrade again, so its d
   const effects = store.db.prepare("SELECT key, value FROM effect WHERE kind = 'assessment'").all().map(row => [row.key, JSON.parse(String(row.value))])
   expect(effects).toEqual([['e9', { triggerId: 'issue-9' }]])
   store.close()
+})
+
+/** The names a schema 11 database holds, built from parts so no earlier-host name appears in the source. */
+const OLD_SKILL = 'dsh-' + 'superagent-', OLD_VAR = 'DSH_' + 'SUPERAGENT_'
+
+it('renames the earlier skill and variable names saved in a schema 11 database, current and historical, and leaves a renamed one alone', () => {
+  const path = join(directory, 'db.sqlite')
+  const seed = new Store(path)
+  const config = { ...defaultPrompts(), skills: { notes: `Load ${OLD_SKILL}github, then cd "$${OLD_VAR}DIR" and "$SUPERAGENT_NAME".` },
+    overrides: { 'skill/github': { text: `Use ${OLD_SKILL}feishu and $${OLD_VAR}GITHUB_NUMBER.` } } }
+  seed.set('prompt-version:1', { revision: 1, previousRevision: 0, savedAt: '', source: 'panel', config })
+  seed.set('prompt-revision', 1)
+  const prepare = `git worktree add "$${OLD_VAR}DIR" -b "agent/$${OLD_VAR}NAME"`
+  // Every saved revision, including the one that is current, holds the old names.
+  for (const name of seed.keys('settings-version:')) {
+    const version = seed.get<{ settings: { executor: object } }>(name)!
+    seed.set(name, { ...version, settings: { ...version.settings, executor: { ...version.settings.executor, prepare } } })
+  }
+  seed.set('settings-version:99', { revision: 99, savedAt: '', source: 'panel', policyVersion: '', policyChanged: false, notified: [], settings: { executor: { prepare } } })
+  seed.set(KV.store.schema, 11)
+  seed.close()
+
+  const store = new Store(path)
+  expect(store.get(KV.store.schema)).toBe(SCHEMA_VERSION)
+  const prompt = store.get<{ config: typeof config }>('prompt-version:1')!.config
+  expect(prompt.skills.notes).toBe('Load superagent-github, then cd "$SUPERAGENT_DIR" and "$SUPERAGENT_NAME".')
+  expect(prompt.overrides['skill/github']!.text).toBe('Use superagent-feishu and $SUPERAGENT_GITHUB_NUMBER.')
+  const renamed = 'git worktree add "$SUPERAGENT_DIR" -b "agent/$SUPERAGENT_NAME"'
+  const prepares = store.keys('settings-version:').map(name => store.get<{ settings: { executor: { prepare: string } } }>(name)!.settings.executor.prepare)
+  expect(prepares).toContain(renamed)
+  expect(prepares.filter(value => value !== renamed)).toEqual([])
+  store.close()
+  // Opening it again changes nothing: the migration ran once.
+  const again = new Store(path)
+  expect(again.keys('settings-version:').map(name => again.get<{ settings: { executor: { prepare: string } } }>(name)!.settings.executor.prepare)).toEqual(prepares)
+  again.close()
 })

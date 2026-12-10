@@ -1,7 +1,7 @@
 /**
  * Runtime-level fixture on a `FakeBackend`: the real Runtime with a temporary state directory, a scripted subprocess for setup's
  * CLI probes, the backend's deterministic clock, and a record of every session the Runtime opens, the tools it gives each, its
- * system prompt, and every message it sends. Replaces the DSH host fixture (`host.ts`) for runtime-level specs.
+ * system prompt, and every message it sends. Replaces the earlier host fixture (`host.ts`) for runtime-level specs.
  *
  * A session's turn stays open, as a real one does while the model works, until the spec ends it with `endTurn`; a turn the spec
  * scripted with `backend.script` runs as scripted instead.
@@ -34,7 +34,7 @@ export function feishu(id: string, text: string, overrides: Record<string, unkno
     mentions: [{ id: 'ou_bot' }], ...overrides }, 'ou_bot', 'cli_bot')!
 }
 
-/** `FakeBackend` whose unscripted turns stay open until `release`, as the DSH fixture's agents stayed running until a spec idled them. */
+/** `FakeBackend` whose unscripted turns stay open until `release`, as the earlier fixture's agents stayed running until a spec idled them. */
 export class HeldBackend extends FakeBackend {
   private readonly queued = new Map<SessionKey, TurnScript[]>()
   private readonly turns = new Map<SessionKey, { script: TurnScript; release: () => void }>()

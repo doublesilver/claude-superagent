@@ -23,7 +23,7 @@ const now = (): string => new Date().toISOString()
 /** Executor settings that control shell execution paths, prepare commands, and command shims. */
 const environment = ({ executor }: SettingsValue) => JSON.stringify([executor.directory, executor.prepare, executor.blockedCommands])
 
-/** Effort names that earlier versions saved (DSH's catalog) and `--effort` does not take, with the nearest one it does. */
+/** Effort names that earlier versions saved (the earlier catalog) and `--effort` does not take, with the nearest one it does. */
 const LEGACY_EFFORTS: Readonly<Record<string, Effort>> = { none: 'low', off: 'low', minimal: 'low', min: 'low', lowest: 'low',
   med: 'medium', normal: 'medium', default: 'medium', 'x-high': 'xhigh', 'extra-high': 'xhigh', 'very-high': 'xhigh', highest: 'max',
   maximum: 'max', ultra: 'max' }

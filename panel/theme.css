@@ -1,4 +1,4 @@
-/* Design tokens the panel styles read; the DSH host used to provide them. */
+/* Design tokens the panel styles read; an earlier host used to provide them. */
 :root {
   color-scheme: light dark;
   --dsw-alias-label-primary: #1d1d1f; --dsw-alias-label-secondary: #4a4a50; --dsw-alias-label-tertiary: #6e6e76;

@@ -99,7 +99,7 @@ it('prints its usage for --help and starts nothing', async () => {
   expect(made.runtimes).toHaveLength(0)
 })
 
-it('exports the library pieces and no DSH plugin entry', async () => {
+it('exports the library pieces and no host plugin entry', async () => {
   const index = await import('../src/index.ts') as Record<string, unknown>
   expect(['Runtime', 'ManagementServer', 'CliBackend', 'SdkBackend', 'LocalSubprocess', 'watchConfig', 'registerGithub', 'registerFeishu']
     .filter(name => index[name] === undefined)).toEqual([])

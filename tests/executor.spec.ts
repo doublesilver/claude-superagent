@@ -9,7 +9,6 @@ import { WORKER_PROFILE } from '../src/backend/profiles.ts'
 import type { Assignment, Ticket, TicketInput } from '../src/core/index.ts'
 import { Later } from '../src/app/effects.ts'
 import { ClaudeExecutor, workerSessionId } from '../src/executor/claude.ts'
-import { DshExecutor } from '../src/executor/dsh.ts'
 
 const DIRECTORY = mkdtempSync(join(tmpdir(), 'executor-'))
 const MIN = 60_000
@@ -77,8 +76,6 @@ const flush = (ms = 0) => vi.advanceTimersByTimeAsync(ms)
 
 beforeEach(() => { vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] }) })
 afterEach(() => { vi.useRealTimers() })
-
-it('keeps the shim: DshExecutor is the Claude Executor', () => { expect(DshExecutor).toBe(ClaudeExecutor) })
 
 it('keeps its slot and stays working when a turn ends with jobs running, and reports waiting only once they end', async () => {
   const h = setup()

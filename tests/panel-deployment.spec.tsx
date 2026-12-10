@@ -11,7 +11,7 @@ it('saves this machine\'s settings in the Deployment settings over PUT deploymen
   await mount()
   await click(tab(zh['tab.settings']))
   await click(find(zh['settingsGroup.deployment'], '.dt-settings-link'))
-  expect(text()).toContain('/srv/dsh-superagent')
+  expect(text()).toContain('/srv/claude-superagent')
   // Accounts are on the Source settings, not here.
   expect(text()).not.toContain('@agent-bot')
   for (const moved of ['仓库克隆', '工单 worktree 目录', '禁用的命令']) expect(text()).not.toContain(moved)
@@ -87,7 +87,7 @@ it('shows a setup problem on the Deployment page with a check button', async () 
   expect(field<HTMLInputElement>(zh.deploymentPromptMaxChars).disabled).toBe(false)
 })
 
-it('reads the state every second after a setup check, until dsh-superagent stopped answering and answers again', async () => {
+it('reads the state every second after a setup check, until claude-superagent stopped answering and answers again', async () => {
   vi.useFakeTimers({ shouldAdvanceTime: true })
   onTestFinished(() => { vi.useRealTimers() })
   server.setup = { ...server.setup, problem: problemOf('agentCliUnset'), accounts: null }

@@ -9,11 +9,6 @@ import { Modal, SegmentedTabs } from '../src/client/controls.tsx'
 declare global { var IS_REACT_ACT_ENVIRONMENT: boolean }
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
-it('imports no @deepseek-ai package, not even as a type', () => {
-  const dir = join(process.cwd(), 'src/client')
-  for (const name of readdirSync(dir)) expect({ name, source: readFileSync(join(dir, name), 'utf8').includes('@deepseek-ai/') }).toEqual({ name, source: false })
-})
-
 it('imports each module of the panel only from modules that do not import it back', () => {
   const dir = join(process.cwd(), 'src/client')
   const graph = new Map(readdirSync(dir).filter(name => /\.tsx?$/.test(name)).map(name => [name, [...readFileSync(join(dir, name), 'utf8')

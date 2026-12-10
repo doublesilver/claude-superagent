@@ -1,5 +1,5 @@
 /**
- * Migrates a schema 10 database to schema 11 in a single transaction so runtime readers never convert legacy shapes.
+ * Migrates a schema 10 database to schema 11 and a schema 11 one to schema 12, each in the Store's single transaction so runtime readers never convert legacy shapes.
  * Databases older than schema 10 are rejected: this version cannot migrate them.
  */
 import { basename } from 'node:path'
@@ -17,7 +17,7 @@ import type { SettingsVersion, Store } from './store.ts'
 import { Versions } from './versions.ts'
 import { KV, type Key } from '../kv.ts'
 
-export const SCHEMA_VERSION = 11
+export const SCHEMA_VERSION = 12
 /** The oldest database schema version this build can open and migrate directly. */
 export const OLDEST_SCHEMA = 10
 /** Returns an error message explaining why `version` cannot be opened: older schemas need a new state directory. */
@@ -178,7 +178,7 @@ function settingsAsVersions(store: Store): void {
 
 /** Settings save origin names recorded by versions before schema 11, mapped to current `SettingsOrigin` values. */
 const ORIGINS: Readonly<Record<string, SettingsOrigin>> = { web: 'panel', 'orchestrator-tool': 'tool', 'policy-sync': 'sync', 'member-sync': 'sync' }
-/** Source kinds removed from dsh-superagent; the unified `github` Source now ingests Issues via notifications. */
+/** Source kinds removed from claude-superagent; the unified `github` Source now ingests Issues via notifications. */
 const REMOVED_SOURCES: readonly string[] = ['github-issue']
 /**
  * Upgrade current and historical settings records to the schema 11 structure: strip removed source kinds from active
@@ -240,7 +240,7 @@ function withoutRemovedFields(value: Stored): Stored {
     return [id, 'config' in fields ? { ...fields, config: withoutMerge(id, fields.config) } : fields]
   })) : undefined
   // Rewrite environment variable prefixes from the project's earlier names in `prepare` commands.
-  if (typeof kept.prepare === 'string') kept.prepare = kept.prepare.replace(/\bDSH_(?:TAG|GO|FREELANCER)_/g, 'DSH_SUPERAGENT_')
+  if (typeof kept.prepare === 'string') kept.prepare = kept.prepare.replace(/\bDSH_(?:TAG|GO|FREELANCER|SUPERAGENT)_/g, 'SUPERAGENT_')
   return { ...rest, ...(typeof paused === 'boolean' ? { paused } : {}), ...(executor ? { executor: kept } : {}),
     ...(instances ? { sources: instances } : {}),
     ...(policy ? { policy: { ...policyRest, ...(rules ? { rules } : {}), ...(parts ? { sources: parts } : {}) } } : {}) }
@@ -268,7 +268,7 @@ const READ_TOOLS: Readonly<Record<string, string>> = { orchestrator_tickets: 'ti
  * Rewrites skill and variable prefixes from the project's earlier names (`dsh-tag`, `dsh-go`, `dsh-freelancer`), replaces retired
  * read tools with `orchestrator_read`, and the four routing tools with `orchestrator_route` and their kind.
  */
-const currentNames = (value: string): string => value.replace(/\bdsh-(?:tag|go|freelancer)-/g, 'dsh-superagent-').replace(/\bDSH_(?:TAG|GO|FREELANCER)_/g, 'DSH_SUPERAGENT_')
+const currentNames = (value: string): string => value.replace(/\bdsh-(?:tag|go|freelancer|superagent)-/g, 'superagent-').replace(/\bDSH_(?:TAG|GO|FREELANCER|SUPERAGENT)_/g, 'SUPERAGENT_')
   .replace(/\borchestrator_(?:tickets|threads|decisions|settings_read|prompts_read|models|ticket_inspect)\b/g, name => `orchestrator_read ${READ_TOOLS[name]}`)
   .replace(/\borchestrator_(?:ticket_(accept|attach|stop)|trigger_(ignore))\b/g, (_name, ticket?: string, trigger?: string) =>
     `orchestrator_route (kind ${ticket ?? trigger ?? ''})`)
@@ -278,7 +278,7 @@ function legacyText(value: string): string {
   for (const [from, to] of RENAMED_TOOLS) result = result.replace(new RegExp(`\\b${from}\\b`, 'g'), to)
   return currentNames(result.replaceAll('reply_to_event_id', 'reply_to_trigger_id').replace(/\bevent_id\b/g, 'trigger_id').replace(/\btask_id\b/g, 'ticket_id')
     .replaceAll('related_tasks', 'related_tickets').replace(/(?<![\w/-])event\//g, 'trigger/').replace(/(?<![\w/-])task\//g, 'ticket/').replaceAll('<event-id>', '<trigger-id>')
-    .replace(/\bguide\/([a-z][a-z0-9-]*)\b/g, (_match, name: string) => LEGACY_FIXED.has(name) ? `the ${name} section` : `skill dsh-superagent-${name}`))
+    .replace(/\bguide\/([a-z][a-z0-9-]*)\b/g, (_match, name: string) => LEGACY_FIXED.has(name) ? `the ${name} section` : `skill superagent-${name}`))
 }
 /**
  * Upgrade a stored prompt configuration to current sections, tool names, and skill references; legacy configurations take
@@ -290,8 +290,7 @@ function normalize(config: unknown): PromptConfig {
   const current = legacy.success ? { ...teamDefaults, delivery: limit ? teamDefaults.delivery.replace(autoMergeThreshold(200), autoMergeThreshold(Number(limit))) : teamDefaults.delivery,
     skills: Object.fromEntries(Object.entries(legacy.data.guides).filter(([name]) => !LEGACY_FIXED.has(name)).map(([name, body]) => [name, legacyText(body)])) }
     : PromptConfigSchema.parse(config)
-  return { communication: currentNames(current.communication), scope: currentNames(current.scope), delivery: currentNames(current.delivery),
-    skills: Object.fromEntries(Object.entries(current.skills).map(([name, body]) => [name, currentNames(body)])) }
+  return renamedPrompts(current)
 }
 /**
  * Normalize stored prompt revisions to current sections and names (recording original configs under `legacy` when saved
@@ -329,6 +328,32 @@ function migratePrompts(store: Store): void {
   store.set(`prompt-version:${previous + 1}`, { revision: previous + 1, previousRevision: previous, savedAt: new Date().toISOString(), source: 'settings-migration', config: next })
   store.set('prompt-revision', previous + 1)
 }
+
+/**
+ * Upgrade a schema 11 database to schema 12: skill names (`<prefix>-github`) and worker variables (`<PREFIX>_DIR`) lost the earlier host's
+ * prefix, so saved prompt revisions and `prepare` commands, current and historical, are rewritten to the new names.
+ * Historical `legacy` copies keep the text as it was saved.
+ */
+export function migrateTo12(store: Store): void {
+  const rename = (settings: unknown): unknown => {
+    if (!isObject(settings) || !isObject(settings.executor) || typeof settings.executor.prepare !== 'string') return settings
+    return { ...settings, executor: { ...settings.executor, prepare: currentNames(settings.executor.prepare) } }
+  }
+  const current = store.get<unknown>('settings')
+  if (current !== undefined) store.set('settings', rename(current))
+  for (const name of store.keys('settings-version:')) {
+    const version = store.get<{ settings: unknown }>(name)!
+    store.set(name, { ...version, settings: rename(version.settings) })
+  }
+  for (const name of store.keys('prompt-version:')) {
+    const version = store.get<{ config: unknown }>(name)!
+    const config = PromptConfigSchema.safeParse(version.config)
+    if (config.success) store.set(name, { ...version, config: renamedPrompts(config.data) })
+  }
+}
+const renamedPrompts = (config: PromptConfig): PromptConfig => ({ communication: currentNames(config.communication), scope: currentNames(config.scope),
+  delivery: currentNames(config.delivery), skills: Object.fromEntries(Object.entries(config.skills).map(([name, body]) => [name, currentNames(body)])),
+  ...config.overrides ? { overrides: Object.fromEntries(Object.entries(config.overrides).map(([key, part]) => [key, { ...part, text: currentNames(part.text) }])) } : {} })
 
 const CELLS: readonly string[] = ['listedUnaddressed', 'unlistedAddressed', 'unlistedUnaddressed']
 /**

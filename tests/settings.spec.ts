@@ -92,8 +92,8 @@ it('saves a role model whose effort an earlier version named, as the nearest eff
   h = await startRuntime()
   const { settings, store } = h.runtime
   const executor = store.settings().executor
-  await settings.save('executor', { ...executor, model: { provider: 'deepseek', model: 'sonnet', reasoningEffort: 'minimal' } }, store.blockRevision('executor'), 'panel')
-  expect(store.settings().executor.model).toEqual({ provider: 'deepseek', model: 'sonnet', reasoningEffort: 'low' })
+  await settings.save('executor', { ...executor, model: { provider: 'other', model: 'sonnet', reasoningEffort: 'minimal' } }, store.blockRevision('executor'), 'panel')
+  expect(store.settings().executor.model).toEqual({ provider: 'other', model: 'sonnet', reasoningEffort: 'low' })
   await settings.save('executor', { ...executor, model: { provider: 'p', model: 'opus', reasoningEffort: 'ultra' } }, store.blockRevision('executor'), 'panel')
   expect(store.settings().executor.model).toEqual({ provider: 'p', model: 'opus', reasoningEffort: 'max' })
   // An effort no version knows leaves the model's own default.
@@ -106,8 +106,8 @@ it('saves a role model whose effort an earlier version named, as the nearest eff
 it('migrates a legacy effort saved before the port when it starts, so a session starts on it instead of failing', async () => {
   h = await startRuntime(store => {
     const saved = store.settings()
-    store.saveSettings({ ...saved, eval: { ...saved.eval, model: { provider: 'deepseek', model: 'opus', reasoningEffort: 'minimal' } } })
+    store.saveSettings({ ...saved, eval: { ...saved.eval, model: { provider: 'other', model: 'opus', reasoningEffort: 'minimal' } } })
   })
-  expect(h.runtime.store.settings().eval.model).toEqual({ provider: 'deepseek', model: 'opus', reasoningEffort: 'low' })
+  expect(h.runtime.store.settings().eval.model).toEqual({ provider: 'other', model: 'opus', reasoningEffort: 'low' })
   expect(h.specs.get(h.runtime.masterId)).toMatchObject({ model: 'opus', effort: 'low' })
 })

@@ -12,7 +12,7 @@ const alive = (pid: number): boolean => { try { process.kill(pid, 0); return tru
 afterEach(() => { vi.unstubAllEnvs() })
 
 describe('credential-shaped environment', () => {
-  it('matches the names DSH stripped', () => {
+  it('matches the names the earlier host stripped', () => {
     for (const name of ['GH_TOKEN', 'ANTHROPIC_API_KEY', 'aws_secret_access_key', 'DB_PASSWORD', 'SSH_AUTH_KEY']) expect(SENSITIVE_ENV_PATTERN.test(name), name).toBe(true)
     for (const name of ['PATH', 'HOME', 'GIT_ASKPASS', 'LANG']) expect(SENSITIVE_ENV_PATTERN.test(name), name).toBe(false)
   })

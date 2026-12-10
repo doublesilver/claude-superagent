@@ -28,7 +28,7 @@ export const ConfigSchema = z.strictObject({
 })
 export type SuperagentConfig = z.infer<typeof ConfigSchema>
 
-/** Keys of the previous (DSH) configuration and where their values live now; named in the error so an old file is fixable. */
+/** Keys of the previous configuration format and where their values live now; named in the error so an old file is fixable. */
 const MOVED: Record<string, string> = {
   repository: 'on the GitHub Source', branchPrefix: 'in the prepare command of the Execution settings', github: 'on the GitHub Source',
   feishu: 'on the Feishu Source', author: 'prompt text', repositoryPath: 'in the prepare command of the Execution settings',

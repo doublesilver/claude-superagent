@@ -43,7 +43,7 @@ it('reads the lists, a ticket, a decision, the settings, the prompts and the mod
   }
   expect(JSON.parse((await read('settings/policy') as { text: string }).text).value.sources.feishu.allowed).toEqual([{ id: 'ou_alice', name: 'Alice' }])
   await expect(read('settings/source:retired')).rejects.toThrow('Unknown settings block')
-  const skills = { built_in: ['dsh-superagent-feishu', 'dsh-superagent-github'], team: [] }
+  const skills = { built_in: ['superagent-feishu', 'superagent-github'], team: [] }
   expect(await read('prompts')).toMatchObject({ revision: 0, read: 'prompts/0', skills, items: [expect.objectContaining({ revision: 0 })], next_offset: null })
   vi.spyOn(h.backend, 'models').mockResolvedValue([{ id: 'm1', label: 'One' }, { id: 'm2', label: 'Two' }])
   expect(await read('models')).toMatchObject({ default: { provider: 'anthropic', model: 'opus' },

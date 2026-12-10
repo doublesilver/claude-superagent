@@ -2,7 +2,7 @@
 import { spawn } from 'node:child_process'
 
 /**
- * Names that look like credentials. Same heuristic DSH applied so that the host's own secrets
+ * Names that look like credentials. Same heuristic the earlier host applied so that the host's own secrets
  * (API keys, tokens kept in its environment) never reach a child implicitly.
  */
 export const SENSITIVE_ENV_PATTERN = /KEY|PASSWORD|SECRET|TOKEN/i
@@ -26,7 +26,7 @@ export interface SpawnSpec {
   signal?: AbortSignal
   timeoutMs?: number
   graceMs: number
-  /** Every disposition is explicit, as in DSH's spawn spec. Output beyond `maxBytes` is dropped and the read reports `lossy`. */
+  /** Every disposition is explicit, as in the earlier host's spawn spec. Output beyond `maxBytes` is dropped and the read reports `lossy`. */
   stdio: { stdin: 'ignore'; stdout: { maxBytes: number }; stderr: { maxBytes: number } }
 }
 /** Read of collected output starting at a byte offset. */

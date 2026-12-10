@@ -18,7 +18,7 @@ const skillFile = (f: ReturnType<typeof sessionsFixture>, spec: SessionSpec, nam
 
 it('uses the configured default model when no model is saved, and the saved model and effort otherwise', () => {
   expect(resolveRoleModel(null, 'opus')).toEqual({ model: 'opus' })
-  expect(resolveRoleModel({ provider: 'deepseek', model: 'sonnet' }, 'opus')).toEqual({ model: 'sonnet' })
+  expect(resolveRoleModel({ provider: 'other', model: 'sonnet' }, 'opus')).toEqual({ model: 'sonnet' })
   expect(resolveRoleModel({ provider: 'x', model: 'claude-opus-4-1', reasoningEffort: 'xhigh' }, 'opus')).toEqual({ model: 'claude-opus-4-1', effort: 'xhigh' })
   expect(() => resolveRoleModel({ provider: 'x', model: 'opus', reasoningEffort: 'minimal' }, 'opus')).toThrow('Unknown effort minimal')
 })
@@ -71,9 +71,9 @@ it('writes the revision\'s skills as files under <stateDir>/skills/r<revision>/.
   await f.make().ensure(WORKER, '/tmp/work', 'T1', 'worker')
   const spec = lastSpec(f)
   expect(spec.skillsDir).toBe(join(f.directory, 'skills', 'r1'))
-  const text = readFileSync(skillFile(f, spec, 'dsh-superagent-custom'), 'utf8')
-  expect(text).toMatch(/^---\nname: dsh-superagent-custom\ndescription: "Custom skill body"\n---\n\nCustom skill body\n$/)
-  expect(existsSync(skillFile(f, spec, 'dsh-superagent-github'))).toBe(true)
+  const text = readFileSync(skillFile(f, spec, 'superagent-custom'), 'utf8')
+  expect(text).toMatch(/^---\nname: superagent-custom\ndescription: "Custom skill body"\n---\n\nCustom skill body\n$/)
+  expect(existsSync(skillFile(f, spec, 'superagent-github'))).toBe(true)
 })
 
 it('gives a session the new revision at its next start after a prompt save, keeping the earlier revision readable', async () => {

@@ -1,5 +1,5 @@
 /**
- * The two session profiles that `cordis.patch.yml` configured for DSH (the worker and router presets), as typed data,
+ * The two session profiles that `cordis.patch.yml` configured for the earlier host (the worker and router presets), as typed data,
  * and the CLI isolation flags measured in the W0 spike (docs/evidence/w0-claude-flags.md; `W0 #n` below refers to its items).
  */
 import { mcpToolName } from './host-tools.ts'

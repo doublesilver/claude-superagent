@@ -1,4 +1,4 @@
-/** The worker and router profiles keep what cordis.patch.yml configured for DSH. */
+/** The worker and router profiles keep what cordis.patch.yml configured for the earlier host. */
 import { describe, expect, it } from 'vitest'
 import { CLI_COMMON_ARGS, CLI_ISOLATION_ARGS, NO_WAIT_MAX_TIMEOUT_MS, ROUTER_PROFILE, WORKER_PROFILE, blockedCommandRules, isolationSettings, profileEnv, profileFor, readDenyRules,
   roleOptions, withBlockedCommands } from '../src/backend/profiles.ts'
