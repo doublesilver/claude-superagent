@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { SENSITIVE_ENV_PATTERN, type SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
+import { SENSITIVE_ENV_PATTERN, type Subprocess } from '../src/infra/subprocess.ts'
 import { GIT_LOCATION, agentVariables, credentialHelper, runAsWorker, verifyDirectory, withoutDirectory, workerBin, workerGitConfig, writeEnvironment }
   from '../src/infra/environment.ts'
 import { CliError } from '../src/infra/commands.ts'
@@ -16,7 +16,7 @@ vi.setConfig({ testTimeout: 30_000 })
 const exec = promisify(execFile)
 let dir: string
 const program = (path: string, body: string): string => { writeFileSync(path, `#!/bin/sh\n${body}\n`); chmodSync(path, 0o755); return path }
-/** Worker shell environment after DSH strips credential-shaped variables. */
+/** Worker shell environment after the subprocess wrapper strips credential-shaped variables. */
 const workerEnv = (env: Record<string, string | undefined>): Record<string, string> =>
   Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined && !SENSITIVE_ENV_PATTERN.test(entry[0])))
 beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'environment-')); mkdirSync(join(dir, 'real')) })
@@ -118,8 +118,8 @@ it('removes every spelling of a directory from PATH and keeps the other entries'
   expect(withoutDirectory([`${bin}/`, join(dir, 'link', 'worker-bin'), '/usr/bin', 'node_modules/.bin'].join(':'), bin)).toBe('/usr/bin:node_modules/.bin')
 })
 
-/** Minimal SubprocessRuntime backed by child_process.spawn with an isolated global git config. */
-const subprocess = (config: string): SubprocessRuntime => ({
+/** Minimal Subprocess backed by child_process.spawn with an isolated global git config. */
+const subprocess = (config: string): Subprocess => ({
   spawn: ({ argv, cwd }: { argv: readonly string[]; cwd: string }) => {
     const child = spawn(argv[0]!, argv.slice(1), { cwd, env: gitEnv({ GIT_CONFIG_GLOBAL: config, GIT_CONFIG_NOSYSTEM: '1' }) })
     const output = { stdout: '', stderr: '' }
@@ -129,7 +129,7 @@ const subprocess = (config: string): SubprocessRuntime => ({
     const done = new Promise(resolve => child.on('close', code => resolve({ exitCode: code, signal: null })))
     return { done, collected: { stdout: reader('stdout'), stderr: reader('stderr') } }
   },
-}) as unknown as SubprocessRuntime
+}) as unknown as Subprocess
 describe('ticket directory check', () => {
   const signal = new AbortController().signal
   const env = () => gitEnv({ GIT_CONFIG_GLOBAL: join(dir, 'global'), GIT_CONFIG_NOSYSTEM: '1' })

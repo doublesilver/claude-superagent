@@ -4,7 +4,6 @@
  */
 import { afterEach, beforeEach, expect, vi } from 'vitest'
 import { z } from 'zod'
-import type { ConfigForm, ConfigFormSnapshot } from '@deepseek-ai/dsh-client-ui-settings/client'
 import type { Api, ApiResponse, RouteParams } from '../../src/app/api.ts'
 import { SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInPart, builtInParts, composePrompt, composeSkill, defaultPrompts,
   environmentSection, policySection, promptParts } from '../../src/app/prompts.ts'
@@ -104,7 +103,13 @@ export interface PanelServer {
   down: boolean
   /** Count of responses not yet consumed by the client. */
   pending: number
-  form?: ConfigForm<Record<string, unknown>> | undefined
+  /** What `GET deployment` answers; `writable: false` serves the limits read-only. */
+  deployment: { revision: number; writable: boolean; limits: Record<string, number> }
+  /** Bodies of the `PUT deployment` requests, and whether the next ones are accepted. */
+  deploymentSaves: { revision: number; limits: Record<string, number | null> }[]
+  acceptDeployment: boolean
+  /** Transcript entries by Session key. */
+  transcripts: Record<string, unknown[]>
   opened: string[]
   dropped: DroppedReply[]
   failing: Extract<Problem, { kind: 'outgoing' }>['outgoing'][]
@@ -247,6 +252,8 @@ function initial(): PanelServer {
     en: 'Feishu message' } }
   const defaults = { revision: 0, previousRevision: null, savedAt: '', source: 'defaults' }
   return {
+    deployment: { revision: 1, writable: true, limits: { promptMaxChars: 100000, admissionContextMaxPages: 10, admissionContextTimeoutMs: 15000 } },
+    deploymentSaves: [], acceptDeployment: true, transcripts: {},
     health: {}, down: false, pending: 0, opened: [], requests: [], misuse: [], queued: new Set(), dropped: [], failing: [],
     setup: { machine: MACHINE, problem: null, feishuProblem: null,
       accounts: { repository: 'acme/widgets', agent: 'agent-bot', feishu: { appId: 'cli_bot', brand: 'feishu', botId: 'ou_bot',
@@ -366,6 +373,19 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     server.revisions[block] = (server.revisions[block] ?? 0) + 1
     return { restarting, revision: server.revisions[block] }
   } },
+  'GET sessions/:key/transcript': { answer: ({ params }) => ({ key: params.key, entries: server.transcripts[params.key] ?? [] }) },
+  'GET deployment': { answer: () => server.deployment },
+  'PUT deployment': { body: true, answer: ({ body }) => {
+    const save = body as { revision: number; limits: Record<string, number | null> }
+    server.deploymentSaves.push(save)
+    const { deployment } = server
+    if (!server.acceptDeployment || !deployment.writable || save.revision !== deployment.revision) return { saved: false, restarting: false }
+    const limits = { ...deployment.limits }
+    for (const [name, value] of Object.entries(save.limits)) { if (value === null) delete limits[name]; else limits[name] = value }
+    server.deployment = { ...deployment, limits, revision: deployment.revision + 1 }
+    return { saved: true, restarting: false }
+  } },
+  'GET health': { answer: () => server.health },
   'GET policy/history': { answer: () => server.history },
   'POST policy-sync/:id': { answer: ({ params }) => ({ policy: server.settings.policy.sources[params.id] }) },
   'POST setup/check': { answer: () => ({ restarting: true }) },
@@ -450,31 +470,4 @@ export function usePanelServer(cleanup: () => void) {
     try { expect(server.misuse).toEqual([]) }
     finally { cleanup(); vi.unstubAllGlobals() }
   })
-}
-
-type Ops = Parameters<ConfigForm<Record<string, unknown>>['mutate']>[0]
-/** Fake DSH host configuration form that records mutations and optionally applies them to its snapshot. */
-export function fakeForm(writable = true, accept = true) {
-  const listeners = new Set<() => void>()
-  let snapshot: ConfigFormSnapshot<Record<string, unknown>> = { status: 'ready', value: { ...MACHINE }, base: undefined, user: undefined,
-    revision: 1, writable,
-    mode: 'host' }
-  const notify = () => { for (const listener of listeners) listener() }
-  const mutations: { ops: Ops; revision: number | undefined }[] = []
-  const form: ConfigForm<Record<string, unknown>> = {
-    getSnapshot: () => snapshot,
-    subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener) } },
-    mutate: async (ops, revision) => {
-      mutations.push({ ops, revision })
-      if (!accept || revision !== snapshot.revision) return false
-      const value = { ...snapshot.value }
-      for (const op of ops) { if (op.op === 'set') value[op.path[0]!] = op.value; else delete value[op.path[0]!] }
-      snapshot = { ...snapshot, value, revision: snapshot.revision! + 1 }
-      notify()
-      return true
-    },
-    set: async () => false, unset: async () => false,
-  }
-  const publish = (patch: Partial<ConfigFormSnapshot<Record<string, unknown>>>) => { snapshot = { ...snapshot, ...patch }; notify() }
-  return { form, mutations, publish }
 }

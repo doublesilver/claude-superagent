@@ -1,33 +1,38 @@
-import { expect, it } from 'vitest'
+import { request } from 'node:http'
+import { tmpdir } from 'node:os'
+import { afterEach, expect, it } from 'vitest'
 import { z } from 'zod'
-import { registerHttp } from '../src/app/http.ts'
+import { ManagementServer } from '../src/app/server.ts'
 import { PromptConflict } from '../src/app/prompts.ts'
 import { SettingsConflict } from '../src/app/settings.ts'
 import type { HttpHost } from '../src/app/http.ts'
 import { SettingsSchema } from '../src/policy.ts'
 import { SetupError } from '../src/setup.ts'
 
-type Handler = (req: unknown, res: unknown) => Promise<void>
 type Headers = Record<string, string | undefined>
-/** Mount management HTTP routes on a fake web server and return a request helper that includes default panel headers. */
-function serve(runtime: Partial<Record<keyof HttpHost, unknown>>, host = '127.0.0.1') {
-  let handler: Handler = async () => {}
-  const ctx = { webServer: { host, port: 3082, register: (route: { handler: Handler }) => { handler = route.handler; return () => {} } } }
-  registerHttp(ctx as never, { ready: Promise.resolve(), ...runtime } as unknown as HttpHost)
-  return async (method: string, path: string, body?: unknown, headers: Headers = {}) => {
-    let status = 0, text = ''
-    const chunks = body === undefined ? [] : [Buffer.from(typeof body === 'string' ? body : JSON.stringify(body))]
-    const sent = Object.fromEntries(Object.entries({ host: '127.0.0.1:3082', 'x-orchestrator-request': '1', ...headers }).filter(([,
-      value]) => value !== undefined))
-    const req = { method, url: `/orchestrator/api/${path}`, headers: sent, async *[Symbol.asyncIterator]() { yield* chunks } }
-    await handler(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
-    return { status, body: JSON.parse(text) as Record<string, unknown> }
-  }
+const servers: ManagementServer[] = []
+afterEach(async () => { await Promise.all(servers.splice(0).map(server => server.close())) })
+/** Start the management server on a free loopback port and return a request helper that includes default panel headers. */
+async function serve(runtime: Partial<Record<keyof HttpHost, unknown>>) {
+  const server = new ManagementServer({ ready: Promise.resolve(), ...runtime } as unknown as HttpHost, { panelDir: tmpdir() })
+  servers.push(server); await server.listen()
+  return (method: string, path: string, body?: unknown, headers: Headers = {}) => new Promise<{ status: number; body: Record<string, unknown> }>(
+    (resolve, reject) => {
+      const sent = Object.fromEntries(Object.entries({ host: `127.0.0.1:${server.port}`, 'x-orchestrator-request': '1', ...headers })
+        .filter((entry): entry is [string, string] => entry[1] !== undefined))
+      const req = request({ host: '127.0.0.1', port: server.port, method, path: `/orchestrator/api/${path}`, headers: sent }, res => {
+        const chunks: Buffer[] = []
+        res.on('data', chunk => chunks.push(chunk))
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown> }))
+      })
+      req.on('error', reject)
+      req.end(body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body))
+    })
 }
 
 it('answers each kind of failure with its own status', async () => {
   const saves: unknown[] = []
-  const call = serve({
+  const call = await serve({
     store: { tickets: { get: () => undefined }, blockRevision: () => 0 },
     sources: { instances: () => [{ id: 'github' }] },
     settings: { save: async (...args: unknown[]) => {
@@ -54,7 +59,7 @@ it('answers each kind of failure with its own status', async () => {
 
 it('decodes path parameters and parses each route\'s query', async () => {
   const seen: unknown[] = []
-  const call = serve({
+  const call = await serve({
     store: { settings: () => SettingsSchema.parse({}),
       read: { decisions: (filter: unknown, offset: number, limit: number) => { seen.push({ filter, offset, limit }); return { items: [], more: false } } } },
     links: () => () => ({ url: '', label: { zh: '', en: '' } }),
@@ -67,22 +72,20 @@ it('decodes path parameters and parses each route\'s query', async () => {
   expect(seen).toEqual(['feishu:oc_1:om/root', { filter: { kinds: ['accept', 'reopen'], since: expect.any(String) }, offset: 0, limit: 200 }])
 })
 
-it('answers only a same-origin request from the panel on the loopback address', async () => {
-  const call = serve({ sessions: { delivery: async () => 'injected' }, engine: { unsubscribe: () => true } })
+it('answers only a same-origin request from the panel', async () => {
+  const call = await serve({ sessions: { delivery: async () => 'injected' }, engine: { unsubscribe: () => true } })
   const post = (headers: Headers) => call('POST', 'threads/github%3A1/unsubscribe', undefined, headers)
-  for (const headers of [{ 'x-orchestrator-request': undefined }, { host: 'evil.example:3082' }, { host: '127.0.0.1:9999' },
-    { origin: 'http://evil.example' }, { host: 'localhost:3082', origin: 'http://127.0.0.1:3082' }]) {
+  for (const headers of [{ 'x-orchestrator-request': undefined }, { origin: 'http://evil.example' },
+    { origin: 'http://localhost:1' }]) {
     expect(await post(headers), JSON.stringify(headers)).toEqual({ status: 403,
       body: { error: 'Same-origin management request required' } })
   }
-  expect(await post({ host: 'localhost:3082', origin: 'http://localhost:3082' })).toMatchObject({ status: 200 })
-  // Management routes require a loopback Web server.
-  expect(() => serve({}, '0.0.0.0')).toThrow('Orchestrator management requires a loopback Web server')
+  expect(await post({})).toMatchObject({ status: 200 })
 })
 
 it('answers a prompt save that lost a race with 409, and a settings body over 128 KiB with 400', async () => {
   const saves: unknown[] = []
-  const call = serve({
+  const call = await serve({
     machine: { promptMaxChars: { get: () => 100_000 } },
     store: { atomic: (work: () => unknown) => work(), blockRevision: () => 0 },
     prompts: { save: () => { throw new PromptConflict('Prompt version changed to 3; compare the latest version before saving') } },

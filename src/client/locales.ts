@@ -1,5 +1,5 @@
 /**
- * Bilingual UI dictionaries (`[zh, en]`) and glossary groupings, following the domain terms in `docs/001-domain.md`.
+ * Chinese and English UI dictionaries (`[zh, en]`; Korean lives in `locales-ko.ts`) and glossary groupings, following the domain terms in `docs/001-domain.md`.
  */
 import { USER_ERRORS } from '../core/errors.ts'
 import { SETUP_PROBLEMS } from '../setup.ts'
@@ -617,6 +617,15 @@ const TEXT = {
   glossaryIntro: ['界面只显示一种语言；文档、代码和工具使用英文术语。', 'The interface shows one language; documents, code and tools use the English terms.'],
   glossaryChinese: ['中文', '中文'],
   glossaryEnglish: ['English', 'English'],
+  glossaryKorean: ['한국어', '한국어'],
+  sessionTitle: ['Session 记录', 'Session transcript'],
+  sessionResume: ['复制 claude --resume 命令', 'Copy claude --resume command'],
+  sessionResumeCopied: ['已复制：{command}', 'Copied: {command}'],
+  sessionNoResume: ['这个 Session 没有可恢复的 uuid。', 'This Session has no uuid to resume.'],
+  sessionEmpty: ['还没有记录。', 'No transcript yet.'],
+  sessionUser: ['用户', 'User'],
+  sessionAssistant: ['助手', 'Assistant'],
+  sessionTool: ['工具', 'Tool'],
   glossaryMeaning: ['含义', 'Meaning'],
   'term.source': ['来源', 'Source'],
   'term.trigger': ['触发', 'Trigger'],
@@ -750,6 +759,7 @@ const TEXT = {
 export type DshSuperagentKey = keyof typeof TEXT
 const language = (index: 0 | 1) => Object.fromEntries(Object.entries(TEXT).map(([key, pair]) => [key, pair[index]])) as Record<DshSuperagentKey, string>
 export const zh = language(0), en = language(1)
+export { ko } from './locales-ko.ts'
 
 /** Glossary terms grouped by stage flow after the acting roles; each key maps to `term.<key>` and `meaning.<key>`. */
 export const GLOSSARY = {
@@ -764,7 +774,3 @@ export const GLOSSARY_VALUES = {
   ticket: ['stage.answer', 'stage.review', 'stage.blocked', 'stage.failed', 'stage.delivery', 'stage.queued', 'stage.working', 'stage.idle', 'ticket.ended'],
   assignment: ['assignment.pending', 'assignment.running', 'assignment.ended'], report: ['report.progress', 'report.waiting', 'report.ready', 'report.blocked', 'report.failed', 'report.dropped'],
 } as const
-
-declare module '@deepseek-ai/dsh-client-ui-slots' {
-  interface LocaleNamespaceMap { dshSuperagent: DshSuperagentKey }
-}

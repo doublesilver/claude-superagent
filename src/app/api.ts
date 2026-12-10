@@ -1,5 +1,5 @@
 /** Type-only management API contract between the web panel and host routes, imported by the panel without bundling host code. */
-import type { ModelCatalog } from '@deepseek-ai/dsh-api-session-controller/types'
+import type { Health } from '../sources/host.ts'
 import type { PromptConfig, Prompts } from './prompts.ts'
 import type { PromptsView, StateView, TicketPageView } from './http.ts'
 import type { HistoryView } from './settings-history.ts'
@@ -13,6 +13,12 @@ export const TICKET_FILTERS = ['open', 'person', 'working', 'idle', 'ended'] as 
 export const THREAD_FILTERS = ['subscribed', 'evaluating', 'recent', 'all'] as const
 export type TicketFilter = typeof TICKET_FILTERS[number]
 export type ThreadFilter = typeof THREAD_FILTERS[number]
+/** Models the Claude backend offers for selection in the panel. */
+export interface ModelCatalog {
+  readonly groups: readonly { readonly id: string; readonly name: string; readonly models: readonly { readonly id: string; readonly name: string
+    readonly reasoning?: { readonly efforts: readonly { readonly id: string; readonly name: string }[] } }[] }[]
+  readonly default?: { readonly provider: string; readonly model: string; readonly reasoningEffort?: string }
+}
 interface Paged { offset?: number; limit?: number }
 /** Whether a context update was already injected into the main Session or is still pending delivery. */
 type Delivery = 'injected' | 'pending'
@@ -42,6 +48,10 @@ export interface Api {
   'GET models': { response: ModelCatalog }
   'GET prompts': { query?: { revision?: number; offset?: number }; response: PromptsView }
   'PUT prompts': { body: { config: PromptConfig; baseRevision: number }; response: { revision: number; context_delivery: Delivery } }
+  'GET sessions/:key/transcript': { response: { key: string; entries: unknown[] } }
+  'GET deployment': { response: unknown }
+  'PUT deployment': { body: unknown; response: { saved: boolean; restarting: boolean } }
+  'GET health': { response: Record<string, Health> }
   'POST prompts/preview': { body: PromptConfig; response: ReturnType<Prompts['preview']> }
 }
 type Path<K> = K extends `${string} ${infer P}` ? P : never

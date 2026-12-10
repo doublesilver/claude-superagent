@@ -290,6 +290,19 @@ Some generic modules still refer directly to GitHub or Feishu:
 
 | Path | Responsibility |
 | --- | --- |
+| `src/config.ts` | The machine configuration file: its zod schema, loading, and a `Volatile` view reloaded when the file changes; it never holds secrets |
+| `src/app/server.ts` | `ManagementServer`: the loopback HTTP server for `/orchestrator/api` and the panel's static files, with the Host header check |
+| `src/backend/types.ts` | The `ClaudeBackend` contract: sessions, deliveries, events and results shared by the CLI, SDK and fake backends |
+| `src/backend/profiles.ts` | The worker and router tool profiles: tools, permission rules, the foreground Bash cap and the router's no-wait guard |
+| `src/backend/ids.ts` | Deterministic message UUIDs, so a retried delivery reuses its identity |
+| `src/backend/errors.ts` | The classification of Claude failures into transient, budget hold and permanent |
+| `src/backend/fake.ts` | `FakeBackend`: a scripted, deterministic backend for tests |
+| `src/backend/host-tools.ts` | Host tools as zod raw shapes and JSON schemas for MCP |
+| `src/infra/subprocess.ts` | `LocalSubprocess`: spawning with abort, timeout, an output cap and credential-shaped variables removed |
+| `src/client/main.tsx` | Mounts the panel as a standalone React page |
+| `src/client/i18n.ts` | The panel's language: query, stored choice, then the browser's |
+| `src/client/locales-ko.ts` | The panel's Korean texts |
+| `src/client/session.tsx` | The in-panel transcript of a Session and the command that resumes it in Claude Code |
 | `src/index.ts` | The main plugin entry: reads the machine settings, starts the Runtime, and gives it the restart that a save of a Source's account uses |
 | `src/deployment.ts` | The plugin `Config` and `Machine`; `resolveDeployment` and `resolveFeishuBot` read the repository and the accounts from the Source settings, each CLI run as Executor shells run it; `SETUP_FIELDS` lists the Source fields setup reads. The code names no person, account or organization |
 | `src/setup.ts` | Setup problems: `SetupError`, with a code, the place that fixes it and the English text the log, the main Session and the panel share |
@@ -403,6 +416,12 @@ Some generic modules still refer directly to GitHub or Feishu:
 
 | Test | Covers |
 | --- | --- |
+| `tests/backend-contract.spec.ts` | The `ClaudeBackend` contract suite, run against `FakeBackend` |
+| `tests/backend-errors.spec.ts` | One case per row of the failure classification |
+| `tests/profiles.spec.ts` | The worker and router tool profiles |
+| `tests/config.spec.ts` | The configuration file: defaults, refused keys and reloads |
+| `tests/subprocess.spec.ts` | Spawning: removed credentials, timeouts and aborts |
+| `tests/server.spec.ts` | The management server: Host and origin checks, static path escapes and routes not yet wired |
 | `tests/core-engine.spec.ts` | Domain rules on in-memory repositories: receiving, Eval, fan-out, resume and stop, interrupted Assignments, the pause, Policy changes, reports and outcomes, attaching, replies, failed deliveries and dismissed problems |
 | `tests/stage.spec.ts` | The Ticket stages, row by row |
 | `tests/policy.spec.ts` | Source scope, the gate, the admission table, Mandate revalidation, the Policy version, settings migrations and assessment outcomes |

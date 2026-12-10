@@ -1,0 +1,63 @@
+import { mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { loadConfig, parseConfig, watchConfig } from '../src/config.ts'
+
+let dir: string
+let file: string
+const write = (value: unknown): void => {
+  writeFileSync(file, JSON.stringify(value))
+  // Force a distinct mtime: two writes inside one timestamp tick would look unchanged.
+  const later = new Date(statSync(file).mtimeMs + 5000)
+  utimesSync(file, later, later)
+}
+beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'config-')); file = join(dir, 'config.json') })
+afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
+
+describe('configuration file', () => {
+  it('takes the plan\'s defaults from an empty or missing file', () => {
+    const config = loadConfig(join(dir, 'absent.json'))
+    expect(config).toMatchObject({ port: 4317, backend: 'cli', claudePath: 'claude', models: { orchestrator: 'opus', worker: 'sonnet' },
+      limits: { promptMaxChars: 100000, admissionContextMaxPages: 10, admissionContextTimeoutMs: 15000 }, sources: { feishu: { enabled: false } } })
+    expect(config.stateDir).toMatch(/^\/.*claude-superagent$/)
+    expect(parseConfig({})).toEqual(config)
+  })
+  it('rejects unknown keys at every level, naming where older keys moved', () => {
+    expect(() => parseConfig({ extra: 1 })).toThrow('keys it does not use: extra')
+    expect(() => parseConfig({ repository: 'acme/widgets', blockedCommands: [] })).toThrow('repository (now on the GitHub Source), blockedCommands (now in the Execution settings)')
+    expect(() => parseConfig({ models: { orchestrator: 'opus', extra: 'x' } })).toThrow(/models/)
+    expect(() => parseConfig({ sources: { feishu: { enabled: true, appSecret: 'x' } } })).toThrow(/sources\.feishu/)
+    // There is no place to put a secret.
+    expect(() => parseConfig({ anthropicApiKey: 'x' })).toThrow('anthropicApiKey')
+  })
+  it('rejects values outside their bounds', () => {
+    for (const bad of [{ stateDir: 'relative' }, { stateDir: '~/x' }, { port: 0 }, { port: 70000 }, { backend: 'api' }, { limits: { promptMaxChars: 10 } }])
+      expect(() => parseConfig(bad), JSON.stringify(bad)).toThrow('invalid')
+  })
+  it('reports unreadable JSON by file', () => {
+    writeFileSync(file, '{')
+    expect(() => loadConfig(file)).toThrow(`${file} is not valid JSON`)
+  })
+})
+
+describe('configuration that follows its file', () => {
+  it('re-reads when the file changes and keeps the state directory chosen at startup', () => {
+    write({ stateDir: join(dir, 'a'), limits: { promptMaxChars: 2000 } })
+    const config = watchConfig(file)
+    expect(config.get().limits.promptMaxChars).toBe(2000)
+    write({ stateDir: join(dir, 'b'), limits: { promptMaxChars: 3000 }, backend: 'sdk' })
+    expect(config.get()).toMatchObject({ stateDir: join(dir, 'a'), backend: 'sdk', limits: { promptMaxChars: 3000 } })
+  })
+  it('keeps the last good configuration and reports an invalid edit once', () => {
+    write({ stateDir: join(dir, 'a'), port: 5000 })
+    const errors: Error[] = []
+    const config = watchConfig(file, error => errors.push(error))
+    write({ stateDir: join(dir, 'a'), port: 'nope' })
+    expect(config.get().port).toBe(5000)
+    expect(config.get().port).toBe(5000)
+    expect(errors).toHaveLength(1)
+    write({ stateDir: join(dir, 'a'), port: 5001 })
+    expect(config.get().port).toBe(5001)
+  })
+})
