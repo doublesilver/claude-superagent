@@ -4,3 +4,5 @@ lib/
 .env
 coverage/
 .omc/
+spikes/out/
+spikes/__pycache__/
