@@ -1,6 +1,7 @@
 /** The worker and router profiles keep what cordis.patch.yml configured for DSH. */
 import { describe, expect, it } from 'vitest'
-import { ROUTER_PROFILE, WORKER_PROFILE, blockedCommandRules, profileEnv, profileFor, roleOptions, withBlockedCommands } from '../src/backend/profiles.ts'
+import { CLI_COMMON_ARGS, CLI_ISOLATION_ARGS, NO_WAIT_MAX_TIMEOUT_MS, ROUTER_PROFILE, WORKER_PROFILE, blockedCommandRules, isolationSettings, profileEnv, profileFor, readDenyRules,
+  roleOptions, withBlockedCommands } from '../src/backend/profiles.ts'
 
 describe('profiles', () => {
   it('gives the worker the work tools and every host tool', () => {
@@ -35,5 +36,21 @@ describe('profiles', () => {
     expect(profileFor('worker')).toBe(WORKER_PROFILE)
     expect(roleOptions('orchestrator').systemPromptMode).toBe('replace')
     expect(roleOptions('worker').systemPromptMode).toBe('append')
+  })
+  it('keeps the W0 flag table: stream-json in and out, strict MCP, no setting sources, never prompting', () => {
+    expect(CLI_COMMON_ARGS).toEqual(['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose'])
+    expect(CLI_ISOLATION_ARGS).toEqual(['--strict-mcp-config', '--setting-sources', '', '--permission-mode', 'dontAsk', '--permission-prompts', 'none'])
+    expect(roleOptions('worker')).toMatchObject({ systemPromptSnapshot: false, permissionPrompts: 'none', settingSources: [] })
+    expect(NO_WAIT_MAX_TIMEOUT_MS).toBe(30_000)
+  })
+  it('denies Read for a path and everything under it with the double-slash absolute form', () => {
+    expect(readDenyRules('/home/u/.aws')).toEqual(['Read(//home/u/.aws)', 'Read(//home/u/.aws/**)'])
+    expect(readDenyRules('/home/u/dir/')).toEqual(['Read(//home/u/dir/)', 'Read(//home/u/dir/**)'])
+  })
+  it('combines sandbox denyRead and Read deny rules, forbids unsandboxed commands, and installs the hook (W0 #7: any one alone leaks)', () => {
+    const settings = isolationSettings({ hookCommand: 'node hook.js --cap-ms 5000', denyPaths: ['/a', '/b', '/a'] }) as any
+    expect(settings.sandbox).toEqual({ enabled: true, failIfUnavailable: true, allowUnsandboxedCommands: false, filesystem: { denyRead: ['/a', '/b'] } })
+    expect(settings.permissions.deny).toEqual(['Read(//a)', 'Read(//a/**)', 'Read(//b)', 'Read(//b/**)'])
+    expect(settings.hooks.PreToolUse).toEqual([{ matcher: 'Bash', hooks: [{ type: 'command', command: 'node hook.js --cap-ms 5000' }] }])
   })
 })

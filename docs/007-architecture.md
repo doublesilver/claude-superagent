@@ -290,6 +290,12 @@ Some generic modules still refer directly to GitHub or Feishu:
 
 | Path | Responsibility |
 | --- | --- |
+| `src/backend/cli.ts` | `CliBackend`: one `claude -p` stream-json process per Session, with control requests for interrupt and stop_task, isolation flags and the login check |
+| `src/backend/stream-json.ts` | Translates Claude Code's stream-json frames into backend events and turn boundaries |
+| `src/backend/mcp-http.ts` | The host's MCP server over loopback HTTP, one token per Session, worker tools scoped to their Ticket |
+| `src/backend/hook-bash.ts` | The PreToolUse hook: caps foreground Bash time and refuses waits in the main Session |
+| `src/backend/sdk.ts` | `SdkBackend`: the same contract on the Claude Agent SDK, with API-key authentication |
+| `src/executor/claude.ts` | `ClaudeExecutor`: worker slots, launches, background settling, handoff, retries and recovery on backend events |
 | `src/config.ts` | The machine configuration file: its zod schema, loading, and a `Volatile` view reloaded when the file changes; it never holds secrets |
 | `src/app/server.ts` | `ManagementServer`: the loopback HTTP server for `/orchestrator/api` and the panel's static files, with the Host header check |
 | `src/backend/types.ts` | The `ClaudeBackend` contract: sessions, deliveries, events and results shared by the CLI, SDK and fake backends |
@@ -416,6 +422,10 @@ Some generic modules still refer directly to GitHub or Feishu:
 
 | Test | Covers |
 | --- | --- |
+| `tests/backend-cli.spec.ts` | `CliBackend` on a fake `claude` that replays recorded frames: the contract, arguments, environment guards and login checks |
+| `tests/backend-sdk.spec.ts` | `SdkBackend` on an injected `query`: the contract and its options |
+| `tests/mcp-http.spec.ts` | The host MCP server: tokens and the separation of main and worker tools |
+| `tests/executor.spec.ts` | Background work, handoff, the reserved slot and retries of `ClaudeExecutor` |
 | `tests/backend-contract.spec.ts` | The `ClaudeBackend` contract suite, run against `FakeBackend` |
 | `tests/backend-errors.spec.ts` | One case per row of the failure classification |
 | `tests/profiles.spec.ts` | The worker and router tool profiles |

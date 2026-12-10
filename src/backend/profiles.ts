@@ -1,12 +1,14 @@
 /**
- * The two session profiles that `cordis.patch.yml` configured for DSH (the worker and router presets), as typed data.
- * Values marked `W0:` depend on the CLI spike (docs/evidence/w0-claude-flags.md) and must be re-checked against it.
+ * The two session profiles that `cordis.patch.yml` configured for DSH (the worker and router presets), as typed data,
+ * and the CLI isolation flags measured in the W0 spike (docs/evidence/w0-claude-flags.md; `W0 #n` below refers to its items).
  */
 import { mcpToolName } from './host-tools.ts'
 import type { Role, ToolProfile } from './types.ts'
 
 /** Foreground command cap of both presets (`timeoutMs`/`maxTimeoutMs: 5000`): a long command must not hold back a person's message. */
 export const BASH_FOREGROUND_CAP_MS = 5000
+/** The router refuses a Bash `timeout` above this and any `sleep`, so it never holds back new input (`sessions.ts` noWait guard). */
+export const NO_WAIT_MAX_TIMEOUT_MS = 30_000
 /** All host tools of the `sa` MCP server, as an allow rule. */
 export const HOST_TOOLS_RULE = mcpToolName('*')
 
@@ -38,11 +40,11 @@ export const ROUTER_PROFILE: ToolProfile = {
 export interface RoleOptions {
   /** The router replaces the system prompt; a worker appends to Claude Code's. */
   systemPromptMode: 'replace' | 'append'
-  /** W0 #5: whether a changed prompt is honoured on `--resume` with `--system-prompt-snapshot off`. */
+  /** W0 #5 (PASS): `--system-prompt-snapshot off` makes `--resume` honour a changed prompt; the default keeps the old one. */
   systemPromptSnapshot: false
-  /** W0: `--permission-prompts none`; the flag is documented but untested. */
+  /** W0 #4e (PASS): `--permission-prompts none` with `dontAsk`; host tool calls succeed with no permission denials. */
   permissionPrompts: 'none'
-  /** W0 #4: which settings sources the CLI loads; `[]` keeps user and project CLAUDE.md out. */
+  /** W0 #4: `--setting-sources ""` keeps user hooks, plugins and the global CLAUDE.md out (`local` gives the same result). */
   settingSources: string[]
 }
 const ROLE_OPTIONS: Record<Role, RoleOptions> = {
@@ -61,8 +63,27 @@ export const withBlockedCommands = (profile: ToolProfile, names: readonly string
 /** Env variables the profile adds to the child environment. */
 export function profileEnv(profile: ToolProfile): Record<string, string> {
   return {
-    // W0 #2: whether lowering the default is honoured is unverified; the PreToolUse hook is the enforcement either way.
+    // W0 #2 (PASS): the env default moves a command to the background after the cap; the PreToolUse hook also clamps an explicit `timeout`.
     BASH_DEFAULT_TIMEOUT_MS: String(profile.bashForegroundCapMs),
     ...profile.backgroundTasks ? {} : { CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: '1' },
+  }
+}
+
+/** Flags every session starts with (W0 #1-#7). */
+export const CLI_COMMON_ARGS: readonly string[] = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose']
+/** Isolation and permission flags (W0 #4, #4e): `--strict-mcp-config` alone isolates nothing; `--setting-sources ""` removes user hooks and CLAUDE.md. Built-in plugins and skills stay, which is normal. */
+export const CLI_ISOLATION_ARGS: readonly string[] = ['--strict-mcp-config', '--setting-sources', '', '--permission-mode', 'dontAsk', '--permission-prompts', 'none']
+/** Permission rule that denies the Read tool (and Grep and Glob, W0 #7) for `path` and everything under it; `//` marks an absolute path. */
+export const readDenyRules = (path: string): string[] => [`Read(/${path})`, `Read(/${path.replace(/\/+$/, '')}/**)`]
+/**
+ * The `--settings` file content: the PreToolUse hook, plus sandbox `denyRead` and permission `Read` deny rules for `denyPaths`.
+ * W0 #7: either one alone leaks (Read deny misses `python3 open()`, sandbox misses the Read tool), and `allowUnsandboxedCommands: false` is required.
+ */
+export function isolationSettings(options: { hookCommand: string; denyPaths: readonly string[] }): Record<string, unknown> {
+  const denyPaths = [...new Set(options.denyPaths)]
+  return {
+    hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: options.hookCommand }] }] },
+    sandbox: { enabled: true, failIfUnavailable: true, allowUnsandboxedCommands: false, filesystem: { denyRead: denyPaths } },
+    permissions: { deny: denyPaths.flatMap(readDenyRules) },
   }
 }

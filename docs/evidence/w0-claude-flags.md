@@ -305,3 +305,23 @@ env -u ANTHROPIC_API_KEY node spikes/w0_10_get_session_messages.mjs <scratchpad>
 - 세션 기록: `~/.claude/projects/-private-tmp-claude-501-s-319148608709-scratchpad-w0-*`(22개 폴더, 각 폴더에 빈 `memory/` 포함)
 - 작업 출력: `/private/tmp/claude-501/-private-tmp-claude-501-s-319148608709-scratchpad-w0-*`(20개)
 - 세션 id(22개): 32e15095-40ea-476c-9e97-cd02f8a4bd1e, 37984816-ac29-4938-899a-31f5101e640b, 15e2bbc7-8b7b-48b0-9efb-278d94ccf002, afce5999-4adc-47ec-a9d9-61b66ec5ca81, 60303bf9-9d7e-45db-97c1-e737df4951c9, a93a9a59-716a-43b4-9658-fa226071005c, e6fbc21b-297b-4498-8172-a79ef4513dee, f1562133-8ef8-4e67-b26b-71b936abe15a, ba270621-0503-453a-b613-0c9c103eda31, 801642f8-0c49-4154-82c9-d5caab48cf2c, c5fd8698-6924-4cf4-be52-d35c592b31aa, 869d69a0-3e7a-4441-8703-c10c608ba2bd, 50ef316b-4f29-41a4-ae3a-c3464427f62e, 4da07f3a-da14-40f2-9285-b8a125b69c07, e8d4ea85-b4b9-4b6c-ab2e-5f8d46e0cb69, f8f60f90-2eeb-4511-8f36-b48e8298e015, 2b03cc72-2ee0-429e-9c1c-0705c0a99c58, 80ed80ad-0b60-4081-950e-301561c6e493, 99b27afe-4b76-4354-997a-ea5213f97384, b2bba5cf-26c2-40b3-aa3c-96d05bd2917c, e06b794f-1cb0-4519-920c-ee4bd9e4d713, f75a4fb6-658a-4e55-947c-e72339dafb40 (마지막 6개는 #7a~7f)
+
+---
+
+## 추가 실측 (E 패키지, 2026-12-10 15:30~15:45 KST): PORT-PLAN "W0 실측 정정" 7번
+
+실측 방법: `CliBackend`(실제 `claude` 2.1.341, 모델 `haiku`, 구독 로그인)를 호스트 MCP(HTTP, 도구 `probe_ping`)와 스킬 하나(`e-probe-skill`)를 붙여 한 세션으로 돌리고, 닫은 뒤 같은 세션을 `--resume`으로 다시 열었습니다. 자식 env는 `PATH`, `HOME`, `USER` 세 개뿐이었고(`ANTHROPIC_API_KEY` 없음), init의 `apiKeySource`는 `none`이었습니다. 추정 사용량 합계는 약 $0.01입니다(구독 모드, 청구액 아님).
+
+| 항목 | 결과 | 근거 |
+|---|---|---|
+| HTTP MCP 기동 지연 | **문제 없음.** 첫 턴 init에서 이미 `mcp_servers: [{name:"sa", status:"connected", source:"dynamic"}]`, 도구 목록에 `mcp__sa__probe_ping`. 메시지를 쓴 뒤 호스트 도구가 불리기까지 약 1.2초(모델 응답 시간 포함). `initialize` 제어 요청 응답 0.3~0.8초 | 4회 실행(`CliBackend` 로그), 초기화는 `control_request{subtype:"initialize"}` 응답 시각 |
+| 재기동(`--resume`) 지연, HTTP MCP 붙은 상태 | `initialize` 0.34~0.80초, 재기동부터 첫 결과까지 1.5~1.7초(한 단어 답) | 같은 실행 |
+| `--add-dir` 스킬 로드 | **`--setting-sources ""`에서는 안 실립니다.** init `skills` 20개(내장)뿐이고 모델이 `Skill{skill:"e-probe-skill"}`을 불렀지만 "not found". `--setting-sources project`를 켜면 실리지만(21개) 워커 cwd의 프로젝트 `.claude/settings.json` 훅·`CLAUDE.md`·`.mcp.json`까지 같이 열립니다(PORT-PLAN 5절 3번 위험). `local`은 안 실림 | `init_probe` 4가지 조합(`""`/`local`/`project` + add-dir, `""` + plugin-dir) |
+| 격리를 지키며 스킬 싣기 | **플러그인으로 싣습니다.** `<plugin>/.claude-plugin/plugin.json`(`{"name":"sa",…}`)과 `<plugin>/skills` → `<skillsDir>/.claude/skills` 심볼릭 링크를 만들고 `--plugin-dir <plugin>`. `--setting-sources ""`에서 init `skills`에 `sa:e-probe-skill`, 비내장 플러그인은 `sa` 하나뿐. `Skill` 도구는 이름을 **접두 없이** `e-probe-skill`로 받아 코드(PROBE-SKILL-4242)를 돌려줌 | `turn_probe`, 이후 `CliBackend` 실행 |
+| 호스트 env 허용목록 | **`USER`가 없으면 로그인이 안 됩니다**(`Not logged in · Please run /login`, `authentication_failed`). `PATH`+`HOME`만으로는 실패, `USER` 하나를 더하면 성공(`LOGNAME`, `TMPDIR`, `SHELL`, `XPC_*`, `SSH_AUTH_SOCK`는 불필요). macOS 키체인 조회에 필요한 것으로 추정(미확인) | 변수 하나씩 더하며 시험 |
+| 중복 uuid 입력 | 트랜스크립트에 이미 있는 `uuid`의 메시지를 다시 보내면 **턴 없이** `command_lifecycle completed`만 옵니다. 같은 `requestId` 재전송이 모델을 두 번 깨우지 않는다는 뜻이고, 백엔드는 `turn-ended`를 기다리면 영원히 막히므로 `completed`로 idle에 돌아가게 처리함 | 실제로 한 번 막혔음(첫 실행 후 같은 세션·같은 uuid 재시도) |
+| `total_cost_usd` | 프로세스가 아니라 **세션 누적**이고 `--resume` 뒤에도 이어집니다. 턴 비용은 직전 총합과의 차이로 계산해야 함 | 재기동 실행에서 첫 값이 직전 총합 + 한 턴과 일치 |
+| 내장 도구 이름 | init `tools`에 `Task`는 있고 `Agent`·`TodoWrite`는 없습니다(프로파일의 `WORKER_BUILTIN`은 `Agent`, `TodoWrite`를 담고 있음). `--tools`에 모르는 이름을 줘도 오류는 없었으나, 이 두 도구가 실제로 막혔는지 풀렸는지는 **미검증** | 첫 턴 init |
+| 미시험 | auto-memory 끄기(`memory_paths.auto`는 여전히 `~/.claude/projects/<cwd>/memory/`), 워커 cwd의 프로젝트 `CLAUDE.md` 로드 여부, 내장 스킬 20개 숨기기, 사용자 훅이 아닌 `--settings` Bash 훅의 실제 호출(이번 턴에는 Bash를 쓰지 않음; 훅 자체는 W0 #2와 단위 시험으로 확인) | |
+
+만든 세션: `~/.claude/projects/-private-tmp-claude-501-s-319148608709-scratchpad-e2e-work/`(세션 `worker-e2e`, `-e2e3`, `-e2e4`의 uuid 3개와 `e/` 작업 폴더의 시험 세션). 작업 폴더는 `/private/tmp/claude-501/s/319148608709/scratchpad/e2e`.

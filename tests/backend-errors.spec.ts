@@ -46,6 +46,10 @@ describe('error classification (PORT-PLAN 3.5)', () => {
       expect(classify({ kind: 'result', subtype, isError: true })?.class).toBe('permanent')
     }
   })
+  it('W0 #6: an interrupted turn (error_during_execution) is not transient, even when its message looks like a network error', () => {
+    expect(classify({ kind: 'result', subtype: 'error_during_execution', isError: true })).toMatchObject({ class: 'permanent', reason: 'error_during_execution' })
+    expect(classify({ kind: 'result', subtype: 'error_during_execution', isError: true, message: 'fetch failed ECONNRESET', status: 503 })?.class).toBe('permanent')
+  })
   it('does not classify a successful result as a failure', () => {
     expect(classify({ kind: 'result', subtype: 'success', isError: false })).toBeUndefined()
     expect(toBackendError({ kind: 'result', subtype: 'success', isError: false }, 'fine')).toBeUndefined()

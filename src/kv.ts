@@ -31,8 +31,15 @@ export const KV = {
     builtIn: family<string, [base: string]>('prompt-built-in:') },
   /** Runtime: the main Session's ID. */
   runtime: { masterId: record<string>('master-id') },
-  /** Sessions: prompt revisions each Session has worked under, ordered oldest first; the last entry (`.at(-1)`) is its active revision. */
-  sessions: { prompts: family<number[], [session: string]>('session-prompts:') },
+  /**
+   * Sessions: prompt revisions each Session has worked under, ordered oldest first (the last entry, `.at(-1)`, is its active
+   * revision); the Claude session uuid of a logical session key; the uuids of messages the session took into history, oldest
+   * first and bounded; and the usage its latest result reported.
+   */
+  sessions: { prompts: family<number[], [session: string]>('session-prompts:'),
+    claude: family<string, [key: string]>('claude-session:'),
+    delivered: family<string[], [key: string]>('delivered:'),
+    usage: family<{ costUsd: number; modelUsage: unknown; at: string }, [key: string]>('usage:') },
   /** Schema 11 migration: legacy main-Session queues imported into the effect table. */
   queues: { relays: record<{ id: string; text: string }[]>('relay-queue'), unsubscribed: record<string[]>('subscription-results'),
     prompts: record<number | null>('prompt-notification'), settings: record<number | null>('settings-notification') },

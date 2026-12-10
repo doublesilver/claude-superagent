@@ -11,8 +11,8 @@ export interface BackendHarness {
   backend: ClaudeBackend
   /** Queues what the next turns of a session do; the implementation maps it onto its own transport. */
   script(key: string, turns: TurnScript[]): void
-  /** Ends a task started with `afterTurn`. */
-  finishTask(key: string, taskId: string): void
+  /** Ends a task started with `afterTurn`; a process-backed harness resolves once the backend has seen the task end. */
+  finishTask(key: string, taskId: string): void | Promise<void>
   cleanup(): Promise<void>
 }
 const KEY = 'worker-t1'
@@ -89,7 +89,7 @@ export function describeBackendContract(name: string, factory: () => BackendHarn
       const tasks = events.flatMap(event => event.type === 'task' ? [`${event.taskId}:${event.status}`] : [])
       expect(tasks).toEqual(['bg1:started', 'bg2:started', 'bg1:completed'])
       expect(handle.runningTasks().map(task => task.id)).toEqual(['bg2'])
-      harness.finishTask(KEY, 'bg2')
+      await harness.finishTask(KEY, 'bg2')
       expect(handle.runningTasks()).toEqual([])
       expect(events.at(-1)).toMatchObject({ type: 'task', taskId: 'bg2', status: 'completed' })
     })

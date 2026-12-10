@@ -1,6 +1,6 @@
 /** Built-in prompt sections, role policies, and transcript projections for orchestrator and worker Sessions. */
 import { bundledSkills, promptFile } from './skill-files.ts'
-import type { SessionEvent } from '@deepseek-ai/dsh-session'
+import type { TranscriptEntry } from '../backend/types.ts'
 export { textPage } from './cards.ts'
 
 /** Built-in host-delivery and tool-usage rules shared by all Sessions; a team may override them (`builtInParts`). */
@@ -25,9 +25,9 @@ export const handoffPolicy = (role: 'orchestrator' | 'worker'): string => `${han
 
 export const autoMergeThreshold = (lines: number): string => `it changes fewer than ${lines} lines (additions plus deletions);`
 
-/** Retains message content while omitting streamed chunks, usage accounting, and reasoning blocks. */
-export function transcriptEntry(event: SessionEvent) {
-  if (event.type !== 'user/message' && event.type !== 'tool/result' && event.type !== 'assistant/message') return undefined
-  const message = event.type === 'user/message' ? event.data : event.data.message
-  return { type: event.type, message: { role: message.role, content: message.content.filter(block => block.type !== 'reasoning') } }
+/** A transcript line as the panel and `orchestrator_read` show it: a person's or the assistant's text, nothing else (no reasoning, usage or chunks). */
+export function transcriptEntry(entry: TranscriptEntry) {
+  if (entry.role === 'system') return undefined
+  return { type: entry.role === 'user' ? 'user/message' as const : 'assistant/message' as const,
+    message: { role: entry.role, content: [{ type: 'text' as const, text: entry.text }] } }
 }

@@ -4,7 +4,7 @@ import type { BackendError, ErrorClass } from './types.ts'
 /** A signal observed on the backend's output, before classification. */
 export type ErrorSignal =
   | { kind: 'api-retry'; error: string; status: number | null }
-  /** W0 #9: the real subscription-limit signal is unverified, so the backend maps whatever it observes to this. */
+  /** W0 #9: a `rate_limit_event` frame whose `status` is `rejected` (its real shape is not reproduced; `resetsAt` is epoch seconds in the frame). */
   | { kind: 'usage-limit'; resetsAt?: string }
   | { kind: 'result'; subtype: string; isError: boolean; assistantError?: string; status?: number | null; message?: string }
   | { kind: 'exit'; code: number | null; signal: string | null; spawnError?: string; gotResult: boolean }
@@ -16,7 +16,8 @@ export interface Classification {
 export const RATE_LIMIT_RETRIES = 3
 const PERMANENT_ERRORS = new Set(['authentication_failed', 'oauth_org_not_allowed', 'billing_error', 'account_on_hold', 'model_not_found', 'invalid_request'])
 const TRANSIENT_ERRORS = new Set(['overloaded', 'server_error'])
-const PERMANENT_SUBTYPES = new Set(['error_max_turns', 'error_max_budget_usd'])
+/** `error_during_execution` is what an interrupted turn ends with (W0 #6), so retrying it would redo work the host cancelled on purpose. */
+const PERMANENT_SUBTYPES = new Set(['error_max_turns', 'error_max_budget_usd', 'error_during_execution'])
 const SPAWN_FAILURES = new Set(['ENOENT', 'EACCES', 'ENOEXEC', 'EPERM'])
 const PASSING = new RegExp(['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EAI_AGAIN', 'ENOTFOUND', 'EPIPE', 'UND_ERR', 'socket hang up', 'fetch failed',
   'network error', 'overloaded', 'rate limit', '\\b(?:408|429|50[0-4])\\b'].join('|'), 'i')
