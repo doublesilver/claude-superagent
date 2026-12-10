@@ -115,7 +115,12 @@ export class Runtime implements SourceHost {
     const restart = options.restart ?? (() => {})
     // Lock the state directory before opening the database so another process cannot migrate or write concurrently.
     mkdirSync(machine.stateDir, { recursive: true, mode: 0o700 })
-    const compromised = (error: Error) => { this.runtimeHealth.set({ state: 'error', detail: error.message }); this.stopped.abort() }
+    // Another process may own the state directory now. Aborting `lifetime` alone would leave the sessions running, since a session
+    // ignores that signal once started, so the Runtime stops as a whole and closes them.
+    const compromised = (error: Error) => {
+      this.runtimeHealth.set({ state: 'error', detail: error.message })
+      void this.stop().catch((failure: unknown) => { logger.error(`claude-superagent could not stop after losing its lock: ${String(failure)}`) })
+    }
     const release = lockSync(machine.stateDir, { stale: 30_000, onCompromised: compromised })
     this.releaseLock = async () => { release() }
     let opened: Store | undefined
@@ -159,7 +164,7 @@ export class Runtime implements SourceHost {
         lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link,
         repliedTo: trigger => repliedTo({ store, sources }, trigger) })
       this.assessor = new MasterAssessor({ get engine() { return runtime.engine }, commands, get deployment() { return setup.deployment }, effects,
-        settings: () => store.settings(), paused: () => this.paused(), threadContext: trigger => sources.threadContext(trigger),
+        settings: () => store.settings(), paused: () => this.paused(), held: () => sessions.hold.active(), threadContext: trigger => sources.threadContext(trigger),
         deliver: (id, text) => sessions.prompt(masterId, id, text, 'steer'), candidateCard: candidate => candidateCard(links, candidate) })
       const outbox = this.outbox = new Outbox({ store, effects, sources, commands, paused: () => this.paused() })
       const { assessor, executor } = this

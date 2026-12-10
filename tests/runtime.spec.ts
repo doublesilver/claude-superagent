@@ -34,6 +34,16 @@ import { preview, readable } from '../src/app/views/text.ts'
 import { decisionList, search, threadDetail, threadList } from '../src/app/views/threads.ts'
 import { executorLoad, ticketDetail, ticketList } from '../src/app/views/tickets.ts'
 
+/** The `onCompromised` callback of the latest state directory lock, so a spec can make the Runtime lose its lock. */
+const lockLoss = vi.hoisted(() => ({ compromise: undefined as ((error: Error) => void) | undefined }))
+vi.mock('proper-lockfile', async original => {
+  const actual = await original<typeof import('proper-lockfile')>()
+  return { ...actual, lockSync: (file: string, options: Parameters<typeof actual.lockSync>[1]) => {
+    lockLoss.compromise = options?.onCompromised
+    return actual.lockSync(file, options)
+  } }
+})
+
 let runtime: Runtime
 const viewsOf = (value: Runtime) => ({ store: value.store, sources: value.sources, links: value.links() })
 const overviewOf = (value: Runtime) => overview(viewsOf(value), value.health, policyVersion(value.store.settings()), executorLoad(value.store, value.executor.activeCount()), value.setupProblem ?? value.feishuProblem)
@@ -1643,6 +1653,17 @@ it('passes the host\'s Claude config directory to each session, so sessions log 
   expect(runtime.sessionEnv().CLAUDE_CONFIG_DIR).toBe('/cfg/claude')
 })
 
+it('stops, closing its sessions, when it loses the state directory lock (NEW-3)', async () => {
+  const master = handleOf(runtime.masterId)
+  expect(master.status()).not.toBe('closed')
+  lockLoss.compromise!(new Error('Unable to update lock within the stale threshold'))
+  expect(runtime.health.runtime).toMatchObject({ state: 'error', detail: 'Unable to update lock within the stale threshold' })
+  // Nobody calls stop(): the Runtime stops by itself, since sessions ignore the lifetime signal once started.
+  await vi.waitFor(() => { expect(master.close).toHaveBeenCalled() })
+  await vi.waitFor(() => { expect(master.status()).toBe('closed') })
+  expect(runtime.lifetime.aborted).toBe(true)
+})
+
 it('waits for setup while Claude Code does not run or is older than it needs, and reports it as a deployment problem', async () => {
   const start = async (version: string | Error) => {
     answers['claude --version'] = version
@@ -1653,7 +1674,8 @@ it('waits for setup while Claude Code does not run or is older than it needs, an
   }
   expect(await start(new Error('spawn claude ENOENT'))).toMatchObject({ place: 'deployment', code: 'claudeMissing', values: { command: 'claude' } })
   expect(runtime.configured()).toBe(false)
-  expect(await start('2.1.301 (Claude Code)\n')).toMatchObject({ place: 'deployment', code: 'claudeTooOld', values: { version: '2.1.301', minimum: CLAUDE_MINIMUM } })
+  // 2.1.316 has blockWritesOutsideWorkingDirectories (2.1.314) but treats Write(*)/Edit(*) as the bare names, which approve any path (NEW-1).
+  expect(await start('2.1.316 (Claude Code)\n')).toMatchObject({ place: 'deployment', code: 'claudeTooOld', values: { version: '2.1.316', minimum: '2.1.317' } })
   expect(await start(`${CLAUDE_MINIMUM} (Claude Code)\n`)).toBeUndefined()
   expect(runtime.configured()).toBe(true)
   expect(await start('2.2.0 (Claude Code)\n')).toBeUndefined()

@@ -8,7 +8,7 @@ import { mandateInstructions, ticketOfSession } from '../executor/claude.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { KV } from '../kv.ts'
 import { policyVersion } from '../policy.ts'
-import { SessionDelivery, promptedUuid } from './delivery.ts'
+import { SessionDelivery, promptedUuid, type Unconsumed } from './delivery.ts'
 import { Later, type Effects } from './effects.ts'
 import type { Variable } from './execution-environment.ts'
 import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
@@ -24,7 +24,7 @@ const RESTART_GRACE_MS = 5000
 export interface SessionsHost {
   /** The Claude backend every session runs on. */
   readonly backend: ClaudeBackend
-  readonly store: Pick<Store, 'tickets' | 'settings' | 'get' | 'set' | 'keys'>
+  readonly store: Pick<Store, 'tickets' | 'settings' | 'get' | 'set' | 'delete' | 'keys'>
   readonly prompts: Pick<Prompts, 'current' | 'version' | 'compose' | 'skills'>
   readonly effects: Pick<Effects, 'enqueue' | 'handle' | 'idle' | 'pending'>
   /** The `models` health entry, which reports managed sessions waiting on the model API's retries. */
@@ -83,15 +83,26 @@ export class Sessions {
       else if (event.type === 'turn-ended') store.set(KV.sessions.usage(event.key), { costUsd: event.result.costUsd, modelUsage: event.result.modelUsage, at: new Date().toISOString() })
       this.retryHealth.observe(event)
       if (event.type === 'exited' && event.error?.class === 'budget-hold') this.hold.start(event.error.resetsAt)
+      // A relay the main Session's process was sent and never took is not in the conversation it resumes: it is relayed again.
+      if (event.type === 'exited' && event.key === this.host.masterId && !this.host.closing()) {
+        for (const message of this.deliveries.unconsumed(event.key)) this.relay(message.requestId, message.text)
+      }
       if (event.type === 'api-retry' || event.type === 'assistant-text' || event.type === 'turn-started' || event.type === 'turn-ended' || event.type === 'exited') this.updateModelHealth()
     })
     this.unhold?.()
     this.unhold = this.hold.onChange(ended => {
+      // Kept in the store, so a restart during the hold does not start sessions straight into the limit again.
+      const until = this.hold.endsAt()
+      if (until) store.set(KV.sessions.hold, until)
+      else store.delete(KV.sessions.hold)
       this.updateModelHealth()
       // The limit may have ended the main Session's turn too, and held what was relayed to it meanwhile, so it is woken.
       if (ended) this.relay(`usage-limit-reset:${ended}`, `The subscription usage limit that held all work until ${ended} has reset. `
         + 'Launches, Input deliveries and relays go on again, and the workers it stopped continue. Pick up anything it cut short.')
     })
+    const saved = store.get(KV.sessions.hold)
+    if (saved) this.hold.restore(saved)
+    if (saved && !this.hold.active()) store.delete(KV.sessions.hold)
   }
   /**
    * Returns the live session `id`, or starts it (resuming a Claude session of that key, if any) in workspace `cwd` with the role's
@@ -149,6 +160,8 @@ export class Sessions {
     await this.deliveries.send({ key: sessionId, open: () => this.reach(sessionId, typeof mode === 'object') }, requestId, text, mode, this.host.lifetime,
       authorize, accepted)
   }
+  /** Hands out, once, what the last process of `sessionId` was sent and ended without taking into its history, to be sent again. */
+  unconsumed(sessionId: string): Unconsumed[] { return this.deliveries.unconsumed(sessionId) }
   /** The uuid of the message `prompt` delivers to `sessionId` under `requestId`, which the backend's `consumed` events name it by. */
   promptedId(sessionId: string, requestId: string): string { return promptedUuid(sessionId, requestId) }
   /** Whether the message `uuid` a `consumed` event of `sessionId` names is one this host sent; false for one a person wrote into the session. */

@@ -9,14 +9,22 @@ export const DELIVERED_LIMIT = 1024
 /** The uuid of the message delivered under `requestId` to session `sessionKey`, the same on every retry. */
 export const promptedUuid = (sessionKey: string, requestId: string): string => messageUuid(sessionKey, requestId)
 
+/** A message written to a session's process that the process ended without taking into its history. */
+export interface Unconsumed { requestId: string; text: string; mode: 'queue' | 'steer' }
+
 /**
  * Delivers messages to Claude sessions at most once per request id, across live and restarted sessions.
  * A message is held while it waits in a session's input (sent, not yet consumed) and once the backend reported its uuid as
  * consumed; consumed uuids are kept in `Store` (`KV.sessions.delivered`), so a re-created host does not send them again. A
- * message still waiting when its process exits is not held, because the process never took it into history.
+ * message still waiting when its process exits is not held, because the process never took it into history; one that was
+ * written to that process is kept for `unconsumed`, so its owner can send it again.
  */
 export class SessionDelivery {
   private readonly pending = new Map<string, Set<string>>()
+  /** Messages written and not yet consumed, by session and uuid, with the process they were written to. */
+  private readonly written = new Map<string, Map<string, Unconsumed & { handle: SessionHandle }>>()
+  /** What the last process of each session ended without taking, until `unconsumed` hands it out. */
+  private readonly lost = new Map<string, Unconsumed[]>()
   private readonly consumed = new Map<string, Set<string>>()
   /** The uuids this instance handed to each session, kept past their consumption, so a message someone else wrote is told apart. */
   private readonly sent = new Map<string, Set<string>>()
@@ -28,10 +36,24 @@ export class SessionDelivery {
   dispose(): void { this.unsubscribe() }
   private observe(event: BackendEvent): void {
     if (event.type === 'consumed') {
-      const waiting = this.pending.get(event.key)
-      for (const uuid of event.uuids) waiting?.delete(uuid)
+      const waiting = this.pending.get(event.key), written = this.written.get(event.key)
+      for (const uuid of event.uuids) { waiting?.delete(uuid); written?.delete(uuid) }
       this.remember(event.key, event.uuids)
-    } else if (event.type === 'exited') this.pending.delete(event.key)
+    } else if (event.type === 'exited') {
+      this.pending.delete(event.key)
+      // Only what went to a process that has now ended: a message being written to its successor is not lost.
+      const written = this.written.get(event.key)
+      const ended = [...written ?? []].filter(([, message]) => message.handle.status() === 'closed')
+      for (const [uuid] of ended) written!.delete(uuid)
+      if (ended.length) this.lost.set(event.key, ended.map(([, { requestId, text, mode }]) => ({ requestId, text, mode })))
+      else this.lost.delete(event.key)
+    }
+  }
+  /** Hands out, once, the messages the last process of `sessionKey` was sent and ended without taking. */
+  unconsumed(sessionKey: string): Unconsumed[] {
+    const lost = this.lost.get(sessionKey) ?? []
+    this.lost.delete(sessionKey)
+    return lost
   }
   private delivered(sessionKey: string): Set<string> {
     let set = this.consumed.get(sessionKey)
@@ -80,9 +102,15 @@ export class SessionDelivery {
         if (!sent) { sent = new Set(); this.sent.set(sessionKey, sent) }
         sent.add(uuid)
         while (sent.size > DELIVERED_LIMIT) sent.delete(sent.values().next().value!)
+        if (typeof mode !== 'object') {
+          let written = this.written.get(sessionKey)
+          if (!written) { written = new Map(); this.written.set(sessionKey, written) }
+          written.set(uuid, { requestId, text, mode, handle })
+        }
         await handle.send({ uuid, text, delivery: typeof mode === 'object' ? { inject: mode.inject } : mode })
       } catch (error) {
         waiting.delete(uuid)
+        this.written.get(sessionKey)?.delete(uuid)
         throw error
       }
       // An injected message never wakes the model, so the write is all there is to wait for.

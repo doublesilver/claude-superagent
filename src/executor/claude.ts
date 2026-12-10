@@ -15,6 +15,7 @@ import type { Store } from '../app/store.ts'
 import { Later, type Effects } from '../app/effects.ts'
 import { executionRoot, type Variable } from '../app/execution-environment.ts'
 import type { Sessions } from '../app/sessions.ts'
+import type { Unconsumed as Message } from '../app/delivery.ts'
 import { WorktreeNameSchema } from '../app/assessment.ts'
 import { resultRelay } from '../app/notices.ts'
 import type { HealthEntry } from '../infra/health.ts'
@@ -75,7 +76,7 @@ export interface ExecutorHost {
   readonly machine: Pick<Machine, 'stateDir'>
   readonly lifetime: AbortSignal
   /** Session manager for worker sessions and for relaying worker reports to the main Session. */
-  readonly sessions: Pick<Sessions, 'ensure' | 'prompt' | 'promptedId' | 'sentByHost' | 'relay' | 'holds' | 'hold'>
+  readonly sessions: Pick<Sessions, 'ensure' | 'prompt' | 'promptedId' | 'sentByHost' | 'relay' | 'holds' | 'hold' | 'unconsumed'>
   closing(): boolean
   /** Whether processing is paused, which holds launches and input deliveries. */
   paused(): boolean
@@ -216,8 +217,11 @@ export class ClaudeExecutor implements Executor {
   private readonly transient = new Map<string, number>()
   /** Assignment IDs currently waiting on a transient-failure backoff timer before resuming their worker turn. */
   private readonly resuming = new Set<string>()
-  /** Assignments whose worker the usage limit stopped, mapped to their ticket, told to continue once the limit resets. */
-  private readonly held = new Map<string, string>()
+  /**
+   * Assignments whose worker the usage limit stopped, mapped to their ticket and what its process was sent and never took, told to
+   * continue once the limit resets.
+   */
+  private readonly held = new Map<string, { ticketId: string; lost: readonly Message[] }>()
   /** Tickets whose worker's turn runs, so a process that ends outside a turn is told apart from one that cut a turn. */
   private readonly turning = new Set<string>()
   /**
@@ -541,14 +545,23 @@ export class ClaudeExecutor implements Executor {
     }
     if (event.type === 'turn-ended') this.turning.delete(ticketId)
     const cut = event.type === 'exited' && this.turning.delete(ticketId)
-    if (event.type !== 'turn-ended' && !(event.type === 'exited' && event.error)) return
+    // What the process was sent and never took, such as an Input written just before it ended, is not in the Session it resumes.
+    const lost = event.type === 'exited' ? this.host.sessions.unconsumed(event.key) : []
+    if (event.type !== 'turn-ended' && !(event.type === 'exited' && (event.error || lost.length))) return
     const ticket = this.host.store.tickets.get(ticketId)
     const assignment = ticket && runningAssignment(ticket)
     if (!ticket || !assignment || !liveTicket(ticket) || this.host.closing()) return
     if (event.type === 'exited') {
-      // A process that ends outside a turn cut no work, and the next delivery resumes its Session: there is no turn to go on with.
-      if (event.error!.class === 'transient' && !cut) return
-      this.failure(ticket, assignment, event.error!.class, event.error!.message, event.error!.resetsAt)
+      const error = event.error
+      // A process that ends outside a turn cut no work, and the next delivery resumes its Session: there is no turn to go on with,
+      // only what it was sent and never took, which goes again, a bounded number of times in a row.
+      if ((!error || error.class === 'transient') && !cut) {
+        if (!lost.length) return
+        if (this.retries(assignment.id, true)) this.goOn(ticket.id, assignment.id, lost, 0)
+        else this.failure(ticket, assignment, 'permanent', error?.message ?? 'The worker\'s Session kept ending before it took its messages')
+        return
+      }
+      if (error) this.failure(ticket, assignment, error.class, error.message, error.resetsAt, lost)
       return
     }
     const { result } = event
@@ -569,11 +582,11 @@ export class ClaudeExecutor implements Executor {
   }
   /** A failure of a worker's turn or process: retried when transient, held when it is a budget limit, otherwise the Ticket fails. */
   private failure(ticket: Ticket, assignment: Assignment, kind: 'retrying' | 'transient' | 'budget-hold' | 'permanent', message: string,
-    resetsAt?: string): void {
+    resetsAt?: string, lost: readonly Message[] = []): void {
     // The backend retries by itself.
     if (kind === 'retrying') return
-    if (kind === 'budget-hold') { this.holdBack(ticket, assignment, resetsAt); return }
-    if (kind === 'transient' && this.retries(assignment.id, true)) { this.resumeAfter(ticket.id, assignment.id, message); return }
+    if (kind === 'budget-hold') { this.holdBack(ticket, assignment, resetsAt, lost); return }
+    if (kind === 'transient' && this.retries(assignment.id, true)) { this.resumeAfter(ticket.id, assignment.id, message, lost); return }
     this.transient.delete(assignment.id)
     void this.background(Promise.resolve().then(() => { this.failed(ticket.id, message) }))
   }
@@ -627,13 +640,16 @@ export class ClaudeExecutor implements Executor {
     return true
   }
   /** Schedules a worker turn retry with exponential backoff after a transient provider or network error. */
-  private resumeAfter(ticketId: string, assignmentId: string, error: unknown): void {
+  private resumeAfter(ticketId: string, assignmentId: string, error: unknown, lost: readonly Message[]): void {
     const tries = this.transient.get(assignmentId)!
     const text = `Your last turn failed for a passing reason (${String(error).slice(0, 200)}). Continue the assignment where it stopped.`
-    this.goOn(ticketId, assignmentId, `retry:${assignmentId}:${tries}`, text, TRANSIENT_BACKOFF_MS * 2 ** (tries - 1))
+    this.goOn(ticketId, assignmentId, [...lost, { requestId: `retry:${assignmentId}:${tries}`, text, mode: 'queue' }], TRANSIENT_BACKOFF_MS * 2 ** (tries - 1))
   }
-  /** Tells a worker whose turn a failure cut to continue, after `delayMs`, once processing runs and a wake slot is free. */
-  private goOn(ticketId: string, assignmentId: string, requestId: string, text: string, delayMs: number): void {
+  /**
+   * Sends a worker `messages` in order, such as what its ended process never took and a word to continue the turn a failure cut,
+   * after `delayMs`, once processing runs and a wake slot is free.
+   */
+  private goOn(ticketId: string, assignmentId: string, messages: readonly Message[], delayMs: number): void {
     this.resuming.add(assignmentId)
     const go = () => {
       if (this.host.closing()) return
@@ -650,7 +666,7 @@ export class ClaudeExecutor implements Executor {
       // A session that exited with the failure starts again, resuming its conversation.
       const sent = Promise.resolve(this.host.backend.get(sessionId) ? undefined
         : this.host.sessions.ensure(sessionId, ticket.execution?.directory ?? '', ticket.title, 'worker'))
-        .then(() => this.host.sessions.prompt(sessionId, requestId, text, 'queue'))
+        .then(async () => { for (const message of messages) await this.host.sessions.prompt(sessionId, message.requestId, message.text, message.mode) })
       void this.background(sent.finally(() => { if (waking) this.slots.free(ticketId); this.resuming.delete(assignmentId) })
         .catch(failure => {
           // A pause, takeover or usage limit hold that began meanwhile holds the message; it goes once that ends.
@@ -666,17 +682,17 @@ export class ClaudeExecutor implements Executor {
    * A worker the usage limit stopped (a budget hold) holds all Claude work until the limit resets, and is told to continue then; its
    * Ticket does not fail. Its Assignment counts as resuming meanwhile, so the idle that may follow reports nothing.
    */
-  private holdBack(ticket: Ticket, assignment: Assignment, resetsAt?: string): void {
+  private holdBack(ticket: Ticket, assignment: Assignment, resetsAt: string | undefined, lost: readonly Message[]): void {
     this.host.sessions.hold.start(resetsAt)
-    this.held.set(assignment.id, ticket.id)
+    this.held.set(assignment.id, { ticketId: ticket.id, lost: [...this.held.get(assignment.id)?.lost ?? [], ...lost] })
     this.resuming.add(assignment.id)
   }
   /** Tells the workers the usage limit stopped to continue, once it reset at `ended`. */
   private resumeHeld(ended: string): void {
     const text = 'Your last turn was stopped because the subscription usage limit was reached. The limit has reset: continue the assignment where it stopped.'
-    for (const [assignmentId, ticketId] of [...this.held]) {
+    for (const [assignmentId, { ticketId, lost }] of [...this.held]) {
       this.held.delete(assignmentId)
-      this.goOn(ticketId, assignmentId, `limit-reset:${assignmentId}:${ended}`, text, 0)
+      this.goOn(ticketId, assignmentId, [...lost, { requestId: `limit-reset:${assignmentId}:${ended}`, text, mode: 'queue' }], 0)
     }
   }
   /** Schedules `then` to run after `ms` milliseconds unless `dispose()` is called first. */

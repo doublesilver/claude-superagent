@@ -80,6 +80,8 @@ export class BudgetHold {
     this.arm()
     this.notify(undefined)
   }
+  /** Holds work until `until` (ISO), a hold saved before a restart, unless that instant has passed meanwhile. */
+  restore(until: string): void { if (Date.parse(until) > this.now()) this.start(until) }
   /** Calls `listener` when the hold starts or extends (with undefined) and when it ends (with the instant it ended at). */
   onChange(listener: (ended: string | undefined) => void): () => void {
     this.listeners.add(listener)

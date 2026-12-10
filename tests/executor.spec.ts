@@ -53,6 +53,7 @@ function setup(max = 3) {
     // Every message this fixture sends stands for one of the host's.
     sentByHost: () => true,
     relay: vi.fn(), holds: vi.fn(async () => false), hold: new BudgetHold(),
+    unconsumed: vi.fn((_session: string): { requestId: string; text: string; mode: 'queue' | 'steer' }[] => []),
   }
   const open = () => [...tickets.values()].filter(ticket => !ticket.ended)
   const kv = new Map<string, unknown>()
@@ -289,8 +290,45 @@ it('does not retry a process that ended outside a turn: nothing was cut, and the
   await flush()
   h.backend.emit({ type: 'exited', key: 'worker-t1', code: 1, signal: null, error: { class: 'transient', message: 'claude ended (code 1, signal none)' } })
   await flush(10 * MIN)
-  expect(h.prompts.filter(prompt => prompt.request.startsWith('retry:'))).toEqual([])
+  expect(h.prompts).toEqual([])
   expect(h.engine.report).not.toHaveBeenCalled()
+})
+
+it('delivers again what a worker\'s process was sent and never took when it ended outside a turn (NEW-5)', async () => {
+  const h = setup()
+  h.add(ticketOf('t1', {}, { report: { state: 'ready', summary: 'PR ready', at: AT } }))
+  await h.turn('t1', { text: 'PR ready' })
+  await flush()
+  h.sessions.unconsumed.mockReturnValueOnce([{ requestId: 'input-ci', text: 'CI failed on main', mode: 'steer' }])
+  h.backend.emit({ type: 'exited', key: 'worker-t1', code: 1, signal: null, error: { class: 'transient', message: 'claude ended (code 1, signal none)' } })
+  await flush()
+  expect(h.sessions.unconsumed).toHaveBeenCalledWith('worker-t1')
+  expect(h.prompts).toEqual([{ session: 'worker-t1', request: 'input-ci', mode: 'steer' }])
+  expect(h.sessions.prompt).toHaveBeenCalledWith('worker-t1', 'input-ci', 'CI failed on main', 'steer')
+  expect(h.engine.report).not.toHaveBeenCalled()
+})
+
+it('fails the Ticket when its worker\'s process keeps ending before it takes what it was sent (NEW-5)', async () => {
+  const h = setup()
+  h.add(ticketOf('t1', {}, { report: { state: 'ready', summary: 'PR ready', at: AT } }))
+  await h.turn('t1', { text: 'PR ready' })
+  await flush()
+  h.sessions.unconsumed.mockReturnValue([{ requestId: 'input-ci', text: 'CI failed on main', mode: 'steer' }])
+  for (let attempt = 0; attempt < 4; attempt++) {
+    h.backend.emit({ type: 'exited', key: 'worker-t1', code: 1, signal: null, error: { class: 'transient', message: 'claude ended (code 1, signal none)' } })
+    await flush()
+  }
+  expect(h.prompts).toHaveLength(3)
+  expect(h.engine.report).toHaveBeenCalledWith('t1', { state: 'failed', summary: expect.stringContaining('claude ended') })
+})
+
+it('delivers what a cut turn\'s process never took before telling the worker to go on (NEW-5)', async () => {
+  const h = setup()
+  h.add(ticketOf('t1'))
+  h.sessions.unconsumed.mockReturnValueOnce([{ requestId: 'input-ci', text: 'CI failed on main', mode: 'steer' }])
+  await h.turn('t1', { exit: { code: 1, signal: null } })
+  await flush(15_000)
+  expect(h.prompts).toEqual([{ session: 'worker-t1', request: 'input-ci', mode: 'steer' }, { session: 'worker-t1', request: 'retry:a-t1:1', mode: 'queue' }])
 })
 
 it('does not deliver an Assignment whose Session a person took over while the launch prepared', async () => {

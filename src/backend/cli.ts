@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url'
 import { toBackendError } from './errors.ts'
 import { MCP_SERVER } from './host-tools.ts'
 import { McpHttpHost } from './mcp-http.ts'
-import { CLI_COMMON_ARGS, CLI_ISOLATION_ARGS, NO_WAIT_MAX_TIMEOUT_MS, isolationSettings, profileEnv } from './profiles.ts'
+import { CLI_COMMON_ARGS, CLI_ISOLATION_ARGS, NO_WAIT_MAX_TIMEOUT_MS, cacheEnv, isolationSettings, profileEnv, sessionCacheDir } from './profiles.ts'
 import { parseFrame, StreamTranslator, type Signal } from './stream-json.ts'
 import { sessionUuid } from './ids.ts'
 import type { BackendError, BackendEvent, ClaudeBackend, HostTool, OutboundMessage, SessionHandle, SessionKey, SessionSpec, TaskInfo,
@@ -408,14 +408,15 @@ export class CliBackend implements ClaudeBackend {
     this.mcp.unregister(key)
   }
   private async start(spec: SessionSpec, tools: HostTool[], signal: AbortSignal): Promise<CliSession> {
-    const env = { ...spec.env, ...profileEnv(spec.profile), ...this.configEnv }
+    const cacheDir = sessionCacheDir(spec.key)
+    const env = { ...spec.env, ...profileEnv(spec.profile), ...cacheEnv(cacheDir), ...this.configEnv }
     const leaked = FORBIDDEN_ENV.filter(name => name in env)
     if (leaked.length) throw new Error(`the child environment must not contain ${leaked.join(', ')}`)
     await this.mcp.start()
     const name = safeName(spec.key)
     const files = { mcp: join(this.runDir, `${name}.mcp.json`), settings: join(this.runDir, `${name}.settings.json`), prompt: join(this.runDir, `${name}.prompt.md`) }
     const pluginDir = join(this.options.stateDir, 'plugins', name)
-    await mkdir(this.runDir, { recursive: true, mode: 0o700 })
+    await Promise.all([mkdir(this.runDir, { recursive: true, mode: 0o700 }), mkdir(cacheDir, { recursive: true, mode: 0o700 })])
     const registration = this.mcp.register(spec.key, spec.role, tools)
     const resume = await this.hasConversation(sessionUuid(spec.key))
     const session = new CliSession(spec.key, this, spec, resume)
@@ -424,6 +425,7 @@ export class CliBackend implements ClaudeBackend {
         writeFile(files.mcp, JSON.stringify({ mcpServers: { [MCP_SERVER]: { type: 'http', url: registration.url, alwaysLoad: true } } }), { mode: 0o600 }),
         writeFile(files.settings, JSON.stringify(isolationSettings({ hookCommand: this.hookCommandLine(spec), cwd: spec.cwd, stateDir: this.options.stateDir,
           claudeConfigDir: this.configDir, denyRead: [...this.options.secretPaths ?? [], this.runDir], denyWrite: this.options.protectedPaths ?? [],
+          role: spec.role, cacheDir,
           ...this.options.allowedDomains ? { allowedDomains: this.options.allowedDomains } : {} })), { mode: 0o600 }),
         writeFile(files.prompt, spec.systemPrompt.text, { mode: 0o600 }),
         this.writeSkillsPlugin(pluginDir, spec.skillsDir),

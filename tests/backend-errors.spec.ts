@@ -46,9 +46,18 @@ describe('error classification (PORT-PLAN 3.5)', () => {
       expect(classify({ kind: 'result', subtype, isError: true })?.class).toBe('permanent')
     }
   })
-  it('W0 #6: an interrupted turn (error_during_execution) is not transient, even when its message looks like a network error', () => {
+  it('W0 #6: an interrupted turn (error_during_execution, api_error_status null) is not transient, even when its message looks like a network error', () => {
     expect(classify({ kind: 'result', subtype: 'error_during_execution', isError: true })).toMatchObject({ class: 'permanent', reason: 'error_during_execution' })
-    expect(classify({ kind: 'result', subtype: 'error_during_execution', isError: true, message: 'fetch failed ECONNRESET', status: 503 })?.class).toBe('permanent')
+    expect(classify({ kind: 'result', subtype: 'error_during_execution', isError: true, status: null })?.class).toBe('permanent')
+    expect(classify({ kind: 'result', subtype: 'error_during_execution', isError: true, message: 'fetch failed ECONNRESET' })?.class).toBe('permanent')
+    expect(classify({ kind: 'result', subtype: 'error_during_execution', isError: true, status: 400 })?.class).toBe('permanent')
+  })
+  it('classifies an error_during_execution that carries a model API failure by its status or assistant error, as other results (the CLI also uses the subtype for startup failures)', () => {
+    expect(classify({ kind: 'result', subtype: 'error_during_execution', isError: true, status: 503 })).toMatchObject({ class: 'transient', reason: 'HTTP 503' })
+    expect(classify({ kind: 'result', subtype: 'error_during_execution', isError: true, assistantError: 'overloaded' })?.class).toBe('transient')
+    expect(classify({ kind: 'result', subtype: 'error_during_execution', isError: true, status: 429 })?.class).toBe('transient')
+    expect(classify({ kind: 'result', subtype: 'error_during_execution', isError: true, status: 429 }, { rateLimitRetries: 3 })?.class).toBe('budget-hold')
+    expect(classify({ kind: 'result', subtype: 'error_during_execution', isError: true, assistantError: 'authentication_failed', status: 401 })?.class).toBe('permanent')
   })
   it('does not classify a successful result as a failure', () => {
     expect(classify({ kind: 'result', subtype: 'success', isError: false })).toBeUndefined()

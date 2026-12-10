@@ -17,8 +17,14 @@ export interface SetupHost {
   restart(): void
 }
 
-/** Oldest Claude Code the backend works with: `-p` Manual mode (2.1.302), `--permission-prompts` (2.1.259), background limits (2.1.285). */
-export const CLAUDE_MINIMUM = '2.1.302'
+/**
+ * Oldest Claude Code the backend works with, the latest of what it relies on: `Write(*)`/`Edit(*)` pre-approving only the working
+ * directories (2.1.317; before, they equal the bare name and approve any path), `permissions.blockWritesOutsideWorkingDirectories`
+ * (2.1.314), `-p` Manual mode (2.1.302), `--permission-prompts` (2.1.259), `--system-prompt-snapshot` (2.1.257, changelog 2.1.267),
+ * worktree commits under the sandbox (2.1.257), `sandbox.failIfUnavailable` (2.1.83), `sandbox.filesystem.allowRead` (2.1.77).
+ * Versions from the permissions and settings docs and the changelog; the sandbox was measured on 2.1.341 (docs/evidence).
+ */
+export const CLAUDE_MINIMUM = '2.1.317'
 const versionOf = (text: string): number[] | undefined => /(\d+)\.(\d+)\.(\d+)/.exec(text)?.slice(1).map(Number)
 const older = (a: number[], b: number[]): boolean => { for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i]! < b[i]!; return false }
 /** Checks that `claude --version` runs and is at least `CLAUDE_MINIMUM`. */

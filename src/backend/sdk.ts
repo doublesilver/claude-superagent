@@ -1,11 +1,12 @@
 /** `ClaudeBackend` on the Claude Agent SDK: one streaming-input `query()` per session, in the host process. */
+import { mkdirSync } from 'node:fs'
 import { createSdkMcpServer, getSessionInfo, getSessionMessages, query, tool } from '@anthropic-ai/claude-agent-sdk'
 import type { HookCallback, Options, SDKMessage, SDKUserMessage, SettingSource, Settings } from '@anthropic-ai/claude-agent-sdk'
 import { toBackendError } from './errors.ts'
 import { noWaitRefusal } from './bash-guard.ts'
 import { MCP_SERVER, toRawShape, toolContent } from './host-tools.ts'
 import { sessionUuid } from './ids.ts'
-import { isolationSettings, profileEnv, roleOptions, type IsolationOptions } from './profiles.ts'
+import { cacheEnv, isolationSettings, profileEnv, roleOptions, sessionCacheDir, type IsolationOptions } from './profiles.ts'
 import type { BackendError, BackendEvent, ClaudeBackend, HostTool, OutboundMessage, SessionHandle, SessionKey, SessionSpec, TaskInfo, ToolProfile,
   TranscriptEntry, TurnResult } from './types.ts'
 
@@ -152,6 +153,8 @@ class SdkSession implements SessionHandle {
   private options(tools: HostTool[], resume: boolean): Options {
     const { spec } = this
     const { profile } = spec
+    const cacheDir = sessionCacheDir(spec.key)
+    mkdirSync(cacheDir, { recursive: true, mode: 0o700 })
     const server = tools.length ? { alwaysLoad: true, ...createSdkMcpServer({ name: MCP_SERVER, alwaysLoad: true, tools: tools.map(hostTool => tool(hostTool.name, hostTool.description,
       toRawShape(hostTool), async args => {
         try {
@@ -175,12 +178,12 @@ class SdkSession implements SessionHandle {
       permissionMode: profile.permissionMode,
       permissionPrompts: 'none',
       settingSources: roleOptions(spec.role).settingSources as SettingSource[],
-      ...this.owner.isolation ? { settings: isolationSettings({ ...this.owner.isolation, cwd: spec.cwd }) as Settings } : {},
+      ...this.owner.isolation ? { settings: isolationSettings({ ...this.owner.isolation, cwd: spec.cwd, role: spec.role, cacheDir }) as Settings } : {},
       additionalDirectories: [spec.skillsDir],
       ...server ? { mcpServers: { [MCP_SERVER]: server }, strictMcpConfig: true } : {},
       hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [bashHook(profile)] }] },
       // Replaces the child environment: only what the host allowlisted plus the profile's own variables.
-      env: { ...spec.env, ...profileEnv(profile) },
+      env: { ...spec.env, ...profileEnv(profile), ...cacheEnv(cacheDir) },
       abortController: this.abort,
     }
   }

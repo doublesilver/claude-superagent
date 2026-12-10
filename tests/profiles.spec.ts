@@ -3,8 +3,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { CLI_COMMON_ARGS, CLI_ISOLATION_ARGS, DEFAULT_ALLOWED_DOMAINS, NO_WAIT_MAX_TIMEOUT_MS, ROUTER_PROFILE, WORKER_PROFILE, blockedCommandRules, isolationSettings, profileEnv,
-  profileFor, readDenyRules, roleOptions, withBlockedCommands } from '../src/backend/profiles.ts'
+import { CLI_COMMON_ARGS, CLI_ISOLATION_ARGS, DEFAULT_ALLOWED_DOMAINS, NO_WAIT_MAX_TIMEOUT_MS, ROUTER_PROFILE, WORKER_PROFILE, blockedCommandRules, cacheEnv, isolationSettings,
+  profileEnv, profileFor, readDenyRules, roleOptions, sessionCacheDir, withBlockedCommands } from '../src/backend/profiles.ts'
 
 describe('profiles', () => {
   it('gives the worker the work tools and every host tool', () => {
@@ -136,6 +136,30 @@ describe('isolation settings', () => {
       expect(settings.sandbox.filesystem.denyRead).toContain(path)
       expect(settings.permissions.deny).toContain(`Read(/${path}/**)`)
     }
+  })
+  it('allows the GitHub archive and release download hosts by default (NEW-8)', () => {
+    expect(DEFAULT_ALLOWED_DOMAINS).toEqual(expect.arrayContaining(['codeload.github.com', 'objects.githubusercontent.com']))
+  })
+  it('lets sandboxed commands write the session\'s package manager caches, where the env points npm, pip and Yarn (NEW-2, measured in docs/evidence/w5)', () => {
+    const dir = sessionCacheDir('worker-t1')
+    expect(dir).toBe(join(tmpdir(), 'claude-superagent-cache', 'worker-t1'))
+    expect(sessionCacheDir('worker-a/../b')).toBe(join(tmpdir(), 'claude-superagent-cache', 'worker-a_.._b'))
+    expect(cacheEnv(dir)).toEqual({ npm_config_cache: join(dir, 'npm'), PIP_CACHE_DIR: join(dir, 'pip'), YARN_CACHE_FOLDER: join(dir, 'yarn') })
+    expect((isolationSettings({ ...BASE, cacheDir: dir }) as any).sandbox.filesystem.allowWrite).toEqual([dir])
+    expect((isolationSettings(BASE) as any).sandbox.filesystem).not.toHaveProperty('allowWrite')
+  })
+  it('denies every session\'s Read tool the agent\'s gh and lark-cli credentials, and the orchestrator\'s sandbox too; a worker\'s gh and git push still read them', () => {
+    const env = { GH_CONFIG_DIR: '/srv/agent/gh', LARKSUITE_CLI_CONFIG_DIR: 'relative/ignored' }
+    const agent = ['/home/u/.config/gh-agent', '/home/u/.lark-cli-superagent', '/srv/agent/gh']
+    const worker = isolationSettings({ ...BASE, env }) as any
+    const router = isolationSettings({ ...BASE, cwd: '/srv/state/router-cwd', role: 'orchestrator', env }) as any
+    for (const path of agent) {
+      expect(worker.permissions.deny).toEqual(expect.arrayContaining([`Read(/${path})`, `Read(/${path}/**)`]))
+      expect(worker.sandbox.filesystem.denyRead).not.toContain(path)
+      expect(router.permissions.deny).toEqual(expect.arrayContaining([`Read(/${path})`, `Read(/${path}/**)`]))
+      expect(router.sandbox.filesystem.denyRead).toContain(path)
+    }
+    expect(JSON.stringify(router)).not.toContain('relative/ignored')
   })
   it('allows the GitHub, package registry and Feishu/Lark hosts by default, or the configured list, and never loopback (H3, H4)', () => {
     expect((isolationSettings(BASE) as any).sandbox.network.allowedDomains).toEqual([...DEFAULT_ALLOWED_DOMAINS])

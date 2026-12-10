@@ -9,7 +9,7 @@
   "sources": { "feishu": { "enabled": false } },
   "isolation": {
     "extraDenyPaths": [],
-    "allowedDomains": ["github.com", "api.github.com", "*.githubusercontent.com", "registry.npmjs.org", "registry.yarnpkg.com", "pypi.org", "files.pythonhosted.org",
-      "open.feishu.cn", "accounts.feishu.cn", "open.larksuite.com", "accounts.larksuite.com"]
+    "allowedDomains": ["github.com", "api.github.com", "codeload.github.com", "*.githubusercontent.com", "objects.githubusercontent.com", "registry.npmjs.org",
+      "registry.yarnpkg.com", "pypi.org", "files.pythonhosted.org", "open.feishu.cn", "accounts.feishu.cn", "open.larksuite.com", "accounts.larksuite.com"]
   }
 }

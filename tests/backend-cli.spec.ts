@@ -11,7 +11,7 @@ import { classify } from '../src/backend/errors.ts'
 import type { TurnScript } from '../src/backend/fake.ts'
 import { decideBash, hookOutput, parseHookArgs } from '../src/backend/hook-bash.ts'
 import { messageUuid, sessionUuid } from '../src/backend/ids.ts'
-import { NO_WAIT_MAX_TIMEOUT_MS, ROUTER_PROFILE, WORKER_PROFILE } from '../src/backend/profiles.ts'
+import { NO_WAIT_MAX_TIMEOUT_MS, ROUTER_PROFILE, WORKER_PROFILE, sessionCacheDir } from '../src/backend/profiles.ts'
 import { parseFrame, StreamTranslator, type Frame, type Signal } from '../src/backend/stream-json.ts'
 import type { BackendEvent, OutboundMessage } from '../src/backend/types.ts'
 import { deferred, sleep, waitUntil } from './fixtures/async.ts'
@@ -132,6 +132,9 @@ describe('CliBackend process setup', () => {
     expect(settings.permissions.blockWritesOutsideWorkingDirectories).toBe(true)
     expect(settings.sandbox.filesystem.denyWrite).toContain(join(h.dir, 'state'))
     expect(settings.sandbox.network.allowedDomains).toContain('github.com')
+    // NEW-2: the package manager caches the env points at are the only writable place outside the working directory and temp.
+    expect(settings.sandbox.filesystem.allowWrite).toEqual([sessionCacheDir(specFor().key)])
+    expect(statSync(sessionCacheDir(specFor().key)).isDirectory()).toBe(true)
     const hook = settings.hooks.PreToolUse[0]
     expect(hook.matcher).toBe('Bash')
     expect(hook.hooks[0].command).toBe("'/opt/hook dir/node' hook-bash.js --cap-ms 5000")
@@ -170,7 +173,9 @@ describe('CliBackend process setup', () => {
       // The configured Claude config directory goes along, so the child writes its transcripts where the backend reads them.
       expect(env).toMatchObject({ PATH: '/usr/bin', HOME: '/h', BASH_DEFAULT_TIMEOUT_MS: '5000', CLAUDE_CONFIG_DIR: join(h.dir, 'config') })
       // the OS may add a few of its own (macOS adds __CF_USER_TEXT_ENCODING); nothing of this test process's environment may be in there
-      expect(Object.keys(env).filter(name => !name.startsWith('__') && !['PATH', 'HOME', 'BASH_DEFAULT_TIMEOUT_MS', 'PWD', 'CLAUDE_CONFIG_DIR'].includes(name))).toEqual([])
+      expect(env).toMatchObject({ npm_config_cache: join(sessionCacheDir(specFor().key), 'npm') })
+      expect(Object.keys(env).filter(name => !name.startsWith('__') && !['PATH', 'HOME', 'BASH_DEFAULT_TIMEOUT_MS', 'PWD', 'CLAUDE_CONFIG_DIR',
+        'npm_config_cache', 'PIP_CACHE_DIR', 'YARN_CACHE_FOLDER'].includes(name))).toEqual([])
     } finally { if (previous === undefined) delete process.env.ANTHROPIC_API_KEY; else process.env.ANTHROPIC_API_KEY = previous }
     for (const name of ['ANTHROPIC_API_KEY', 'GH_TOKEN', 'GITHUB_TOKEN']) {
       await expect(h.backend.open({ ...specFor(`worker-${name}`), env: { [name]: 'x' } }, [], new AbortController().signal)).rejects.toThrow(name)

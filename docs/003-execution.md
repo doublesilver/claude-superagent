@@ -151,7 +151,11 @@ Sources poll subscribed Threads while a live Ticket subscribes, and for two week
 
 When an Executor Session reports `blocked` or `failed`, or fails to start or errors, which records `failed`, the Ticket takes no automatic Input.
 
-A passing failure of the model provider or the network, an HTTP 408, 429 or 5xx or a refused, reset or timed-out connection, is tried again first, three times with a growing backoff: a launch runs again, and a worker whose turn failed is told to go on; a failed prepare command is not tried again. Claude Code's own retries of the model API come first and show on the `models` health entry. Repeated `rate_limit` results, or a usage-limit signal, are a budget hold and do not fail the Ticket. Any other failure that is not passing, such as an authentication error or a turn that hit its turn or budget limit, fails it.
+A passing failure of the model provider or the network, an HTTP 408, 429 or 5xx or a refused, reset or timed-out connection, is tried again first, three times with a growing backoff: a launch runs again, and a worker whose turn failed is told to go on; a failed prepare command is not tried again. Claude Code's own retries of the model API come first and show on the `models` health entry. Repeated `rate_limit` results, or a usage-limit signal, are a budget hold and do not fail the Ticket. Any other failure that is not passing, such as an authentication error or a turn that hit its turn or budget limit, fails it. A turn that ends `error_during_execution`, which is what an interrupted turn ends with, is not passing unless it carries a 408, 429 or 5xx status or a passing model error.
+
+A budget hold stops all Claude work until the limit resets: launches, Input deliveries, relays to the main Session and candidate deliveries wait, and the workers it stopped are told to go on after. A restart during the hold keeps it.
+
+A process can end after it was handed a message and before a turn took it, such as an Input just delivered. The message is not in the conversation the Session resumes, so it is sent again, also when the process ended outside a turn; for a turn the end cut, before the word to go on. When the process keeps ending before it takes what it was sent, three times in a row, the Ticket fails.
 
 Once failed, CI and bot messages are recorded on it, but they are not delivered and do not wake the Session.
 

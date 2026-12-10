@@ -16,8 +16,13 @@ export interface Classification {
 export const RATE_LIMIT_RETRIES = 3
 const PERMANENT_ERRORS = new Set(['authentication_failed', 'oauth_org_not_allowed', 'billing_error', 'account_on_hold', 'model_not_found', 'invalid_request'])
 const TRANSIENT_ERRORS = new Set(['overloaded', 'server_error'])
-/** `error_during_execution` is what an interrupted turn ends with (W0 #6), so retrying it would redo work the host cancelled on purpose. */
-const PERMANENT_SUBTYPES = new Set(['error_max_turns', 'error_max_budget_usd', 'error_during_execution'])
+const PERMANENT_SUBTYPES = new Set(['error_max_turns', 'error_max_budget_usd'])
+/**
+ * `error_during_execution` is what an interrupted turn ends with, with `api_error_status: null` (W0 #6 recordings), so retrying it would
+ * redo work the host cancelled on purpose. The CLI also writes it for a known startup failure and an auto-mode abort (2.1.341 bundle text,
+ * settings docs); one that carries a model API status or assistant error is classified by those, like any other failed result.
+ */
+const INTERRUPTED = 'error_during_execution'
 const SPAWN_FAILURES = new Set(['ENOENT', 'EACCES', 'ENOEXEC', 'EPERM'])
 const PASSING = new RegExp(['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EAI_AGAIN', 'ENOTFOUND', 'EPIPE', 'UND_ERR', 'socket hang up', 'fetch failed',
   'network error', 'overloaded', 'rate limit', '\\b(?:408|429|50[0-4])\\b'].join('|'), 'i')
@@ -37,9 +42,10 @@ export function classify(signal: ErrorSignal, context: { rateLimitRetries?: numb
       return { class: 'transient', reason: `the process ended without a result (code ${signal.code ?? 'none'}, signal ${signal.signal ?? 'none'})` }
     }
     case 'result': {
-      if (!signal.isError && !PERMANENT_SUBTYPES.has(signal.subtype)) return undefined
+      if (!signal.isError && !PERMANENT_SUBTYPES.has(signal.subtype) && signal.subtype !== INTERRUPTED) return undefined
       if (PERMANENT_SUBTYPES.has(signal.subtype)) return { class: 'permanent', reason: signal.subtype }
       const error = signal.assistantError
+      if (signal.subtype === INTERRUPTED && !error && !transientStatus(signal.status)) return { class: 'permanent', reason: signal.subtype }
       if (error && PERMANENT_ERRORS.has(error)) return { class: 'permanent', reason: error }
       if (error === 'rate_limit' || signal.status === 429) {
         return (context.rateLimitRetries ?? 0) >= RATE_LIMIT_RETRIES

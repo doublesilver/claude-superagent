@@ -90,13 +90,24 @@ export const editDenyRules = (path: string): string[] => [`Edit(/${path})`, `Edi
  * Hosts sandboxed commands may reach: git and gh on GitHub, the npm, Yarn and PyPI registries, and the Feishu/Lark open API that
  * lark-cli calls. Anything else is denied, because under `dontAsk` the sandbox denies a host outside the allowlist instead of asking.
  */
-export const DEFAULT_ALLOWED_DOMAINS: readonly string[] = ['github.com', 'api.github.com', '*.githubusercontent.com', 'registry.npmjs.org', 'registry.yarnpkg.com',
-  'pypi.org', 'files.pythonhosted.org', 'open.feishu.cn', 'accounts.feishu.cn', 'open.larksuite.com', 'accounts.larksuite.com']
+export const DEFAULT_ALLOWED_DOMAINS: readonly string[] = ['github.com', 'api.github.com', 'codeload.github.com', '*.githubusercontent.com',
+  'objects.githubusercontent.com', 'registry.npmjs.org', 'registry.yarnpkg.com', 'pypi.org', 'files.pythonhosted.org', 'open.feishu.cn', 'accounts.feishu.cn',
+  'open.larksuite.com', 'accounts.larksuite.com']
 /**
  * Credentials under the home directory no session may read. The agent's own gh and lark-cli use separate directories
  * (`GH_CONFIG_DIR`, `LARKSUITE_CLI_CONFIG_DIR`, docs/006), so the operator's defaults `~/.config/gh` and `~/.lark-cli` are denied.
  */
 const HOME_SECRETS = ['.config/gh', '.lark-cli', '.ssh', '.aws', '.config/claude', '.gnupg', '.netrc', '.git-credentials']
+/**
+ * The agent's own gh and lark-cli credentials (docs/006): a worker's sandboxed `gh`, `git push` and `lark-cli` read them, so only the
+ * Read tool is denied them there; the orchestrator leaves CLI reads to workers (prompts/cli.md), so its sandbox is denied them too.
+ */
+const AGENT_SECRETS = ['.config/gh-agent', '.lark-cli-superagent']
+/** Where each session's package manager caches go, which its sandboxed commands may write; the default `~/.npm` and the like are not writable. */
+export const sessionCacheDir = (key: string): string => join(tmpdir(), 'claude-superagent-cache', key.replace(/[^A-Za-z0-9._-]/g, '_'))
+/** The variables that point npm, pip and Yarn at `dir` (`sessionCacheDir`). */
+export const cacheEnv = (dir: string): Record<string, string> =>
+  ({ npm_config_cache: join(dir, 'npm'), PIP_CACHE_DIR: join(dir, 'pip'), YARN_CACHE_FOLDER: join(dir, 'yarn') })
 /** Files under the Claude Code configuration directory that would change how a later session starts, or run code outside the sandbox. */
 const CLAUDE_CONFIG_PROTECTED = ['settings.json', 'settings.local.json', 'hooks', 'plugins', 'skills', 'agents', 'commands', 'CLAUDE.md']
 /**
@@ -145,6 +156,12 @@ export interface IsolationOptions {
   denyWrite?: readonly string[]
   /** Hosts sandboxed commands may reach; default `DEFAULT_ALLOWED_DOMAINS`. */
   allowedDomains?: readonly string[]
+  /** Default `worker`; the orchestrator's sandbox is also denied the agent's CLI credentials. */
+  role?: Role
+  /** The session's package manager cache directory (`sessionCacheDir`), which its sandboxed commands may write. */
+  cacheDir?: string
+  /** Where `GH_CONFIG_DIR` and `LARKSUITE_CLI_CONFIG_DIR` are read from, when they name other credential directories; default `process.env`. */
+  env?: Readonly<Record<string, string | undefined>>
 }
 /**
  * The `--settings` content: the PreToolUse hook, the sandbox, and permission deny rules.
@@ -163,7 +180,11 @@ export function isolationSettings(options: IsolationOptions): Record<string, unk
   const fenced = areas.flatMap(area => allBut(area, cwd, area === stateDir ? STATE_ENTRIES : []))
   const readable = new Set(STATE_READABLE.map(name => join(stateDir, name)))
   const secrets = [...HOME_SECRETS.map(name => join(home, name)), join(options.claudeConfigDir, '.credentials*'), join(stateDir, 'run')]
-  const denyRead = [...new Set([...secrets, ...options.denyRead ?? []])]
+  const env = options.env ?? process.env
+  const agentSecrets = [...new Set([...AGENT_SECRETS.map(name => join(home, name)),
+    ...[env.GH_CONFIG_DIR, env.LARKSUITE_CLI_CONFIG_DIR].filter((path): path is string => !!path && isAbsolute(path))])]
+  const router = options.role === 'orchestrator'
+  const denyRead = [...new Set([...secrets, ...router ? agentSecrets : [], ...options.denyRead ?? []])]
   const denyWrite = [...new Set([...fenced, ...options.denyWrite ?? [], join(home, 'Library', 'LaunchAgents'),
     ...CLAUDE_CONFIG_PROTECTED.map(name => join(options.claudeConfigDir, name)), join(home, '.claude.json')])]
   const readFence = fenced.filter(path => !readable.has(path))
@@ -173,16 +194,19 @@ export function isolationSettings(options: IsolationOptions): Record<string, unk
       enabled: true, failIfUnavailable: true, allowUnsandboxedCommands: false,
       // sandboxing "denyRead/allowRead": where read rules overlap the narrower path applies, so the whole area is denied and the
       // session's own directory and the shared entries re-opened; that also covers worktrees created after this session started.
-      filesystem: { denyRead: [...new Set([...areas, ...denyRead])], allowRead: [cwd, ...readable], denyWrite },
+      filesystem: { denyRead: [...new Set([...areas, ...denyRead])], allowRead: [cwd, ...readable], denyWrite,
+        ...options.cacheDir ? { allowWrite: [options.cacheDir] } : {} },
       // No `allowLocalBinding`: off, sandboxed commands on macOS cannot connect to localhost, where the management API listens
       // (settings-reference `sandbox.network.allowLocalBinding`).
       network: { allowedDomains: [...options.allowedDomains ?? DEFAULT_ALLOWED_DOMAINS] },
     },
     permissions: {
       blockWritesOutsideWorkingDirectories: true,
-      // Read deny rules cannot carve a directory back out of an absolute-path deny (permissions "`!` pattern" limits), so the Read
-      // tool gets the area's entries one by one: a worktree created after this session started is fenced only by the sandbox.
-      deny: [...[...readFence, ...denyRead].flatMap(readDenyRules), ...denyWrite.flatMap(editDenyRules)],
+      // Deny rules win over allow rules whatever their specificity (permissions "Rules are evaluated in order"), and a `!` deny rule
+      // does not carve an own worktree out of a `//` area deny either (measured, docs/evidence/w5-sandbox-writes.md), so the Read tool
+      // gets the area's entries one by one: two rules per worktree that exists when the session starts, and a worktree created later
+      // is fenced only by the sandbox until the session restarts. Removing ended Tickets' worktrees keeps the list short.
+      deny: [...[...new Set([...readFence, ...denyRead, ...agentSecrets])].flatMap(readDenyRules), ...denyWrite.flatMap(editDenyRules)],
     },
   }
 }

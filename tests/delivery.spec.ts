@@ -30,6 +30,35 @@ it.each(['queue', 'steer'] as const)('delivers %s once however often the request
   expect(sessions.promptedId(WORKER, 'request')).toBe(messageUuid(WORKER, 'request'))
 })
 
+it('hands back, once, what a process was sent and never took before it ended, but not what it took (NEW-5)', async () => {
+  const f = fixture()
+  const sessions = f.make()
+  const handle = await sessions.ensure(WORKER, '/tmp/work', 'T1', 'worker')
+  await sessions.prompt(WORKER, 'taken', 'one', 'steer')
+  await handle.whenIdle()
+  // The next message is written to stdin, but the process ends before a turn takes it.
+  vi.spyOn(handle, 'send').mockResolvedValue()
+  await sessions.prompt(WORKER, 'written', 'two', 'steer')
+  expect(sessions.unconsumed(WORKER)).toEqual([])
+  await handle.close({ graceMs: 0 })
+  expect(sessions.unconsumed(WORKER)).toEqual([{ requestId: 'written', text: 'two', mode: 'steer' }])
+  expect(sessions.unconsumed(WORKER)).toEqual([])
+  expect(await sessions.holds(WORKER, 'written')).toBe(false)
+  expect(await sessions.holds(WORKER, 'taken')).toBe(true)
+})
+
+it('relays again what the main Session\'s process was sent and never took before it ended (NEW-5)', async () => {
+  const f = fixture()
+  const sessions = f.make()
+  sessions.install()
+  const handle = await sessions.ensure(MASTER, '/tmp/router', 'main', 'orchestrator')
+  vi.spyOn(handle, 'send').mockResolvedValue()
+  await sessions.prompt(MASTER, 'candidate:e1', '{"kind":"candidate"}', 'steer')
+  await handle.close({ graceMs: 0 })
+  expect(f.effects.enqueue).toHaveBeenCalledWith('relay', 'candidate:e1', { text: '{"kind":"candidate"}' })
+  sessions.dispose()
+})
+
 it('delivers a different request on its own', async () => {
   const f = fixture()
   const sessions = f.make()

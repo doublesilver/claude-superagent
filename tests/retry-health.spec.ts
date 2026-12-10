@@ -119,6 +119,39 @@ it('holds relays and session starts while the usage limit is reached, shows when
   } finally { vi.useRealTimers() }
 })
 
+it('keeps a usage limit hold across a host restart until it resets, and forgets one that ended while the host was down (NEW-4)', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+  vi.setSystemTime(epoch)
+  try {
+    const f = sessionsFixture()
+    fixtures.push(f)
+    const before = f.make()
+    before.install()
+    const resetsAt = at(3600)
+    before.hold.start(resetsAt)
+    before.dispose()
+    // A new host on the same state directory.
+    const after = f.make()
+    after.install()
+    expect(after.hold.active()).toBe(true)
+    expect(after.hold.endsAt()).toBe(resetsAt)
+    await expect(after.prompt(WORKER, 'request', 'hello', 'queue')).rejects.toBeInstanceOf(Later)
+    await vi.advanceTimersByTimeAsync(3_600_000)
+    expect(after.hold.active()).toBe(false)
+    after.dispose()
+    const later = f.make()
+    later.install()
+    expect(later.hold.active()).toBe(false)
+    later.hold.start(at(7200))
+    later.dispose()
+    vi.setSystemTime(epoch + 7_300_000)
+    const restarted = f.make()
+    restarted.install()
+    expect(restarted.hold.active()).toBe(false)
+    restarted.dispose()
+  } finally { vi.useRealTimers() }
+})
+
 it('extends a hold to a later reset, keeps the earlier end otherwise, and holds at least a minute for a reset already past', () => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
   vi.setSystemTime(epoch)

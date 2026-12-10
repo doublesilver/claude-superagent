@@ -32,7 +32,7 @@ flowchart TB
 
 Startup registers management routes and runs Setup. After setup resolves, it installs Session and Executor hooks, ensures the main Session exists, starts Policy syncs, resumes interrupted Assignments, and starts passes and effects. `ready` marks completion of startup.
 
-Shutdown cancels turns, waits for passes, effects and agents, restores the process environment, closes the Store and releases the lock. Source plugins inject Runtime as the `orchestrator` service through the narrow `SourceHost` interface.
+Shutdown cancels turns, waits for passes, effects and agents, restores the process environment, closes the Store and releases the lock. Losing the lock (another process may own the state directory now) reports the `runtime` health entry as an error and shuts down the same way, closing the sessions, which do not follow the `lifetime` signal once started. Source plugins inject Runtime as the `orchestrator` service through the narrow `SourceHost` interface.
 
 | Part | Module | Does |
 | --- | --- | --- |
@@ -171,10 +171,10 @@ Failures retry with exponential backoff. Throwing `Later` defers work without co
 
 | Kind | Handler | Does | At once | Retry |
 | --- | --- | --- | --- | --- |
-| `assessment` | MasterAssessor | Steers an Eval's candidate card into the main Session's turn, then tells the Engine it was delivered, which starts the Eval's deadline | 4, none while paused | 2 s doubling to 60 s |
-| `launch` | ClaudeExecutor | Launches a pending Assignment: prepare command, Executor Session, assignment message | The free worker slots, none while paused | A passing failure of the model provider or the network runs again after 5 s doubling to 300 s, three times; any other failure, and a failed prepare command, fails its Ticket. One held by a pause or by full worker slots tries again after 5 s |
-| `delivery` | ClaudeExecutor | Hands a Ticket's waiting Inputs to its running Assignment, in order | 4, none while paused | 2 s doubling to 60 s; one that waits for a worker slot tries again after 2 s |
-| `relay` | Sessions | Steers a worker's report or question, or a person's follow-up, into the main Session's turn | 1, in queue order | 2 s doubling to 60 s |
+| `assessment` | MasterAssessor | Steers an Eval's candidate card into the main Session's turn, then tells the Engine it was delivered, which starts the Eval's deadline | 4, none while paused or while the usage limit holds | 2 s doubling to 60 s |
+| `launch` | ClaudeExecutor | Launches a pending Assignment: prepare command, Executor Session, assignment message | The free worker slots, none while paused or while the usage limit holds | A passing failure of the model provider or the network runs again after 5 s doubling to 300 s, three times; any other failure, and a failed prepare command, fails its Ticket. One held by a pause or by full worker slots tries again after 5 s |
+| `delivery` | ClaudeExecutor | Hands a Ticket's waiting Inputs to its running Assignment, in order | 4, none while paused or while the usage limit holds | 2 s doubling to 60 s; one that waits for a worker slot tries again after 2 s |
+| `relay` | Sessions | Steers a worker's report or question, or a person's follow-up, into the main Session's turn; also a message the main Session's process was sent and ended without taking | 1, in queue order, none while the usage limit holds | 2 s doubling to 60 s |
 | `notice` | Sessions | Injects a notice into the main Session without waking it | 1, in queue order | 2 s doubling to 60 s |
 | `reply` | Outbox | Sends a message for a Channel through its Source, after the earlier messages of its Ticket to its conversation that have not failed three times; withdrawing the message cancels it | 1, none while paused | 5 s doubling to 300 s; one whose Source is off, or behind an earlier message, tries again after 5 s |
 
@@ -234,7 +234,9 @@ Validation inherits an omitted base from the saved override, drops removed parts
 
 `Sessions` (`src/app/sessions.ts`) manages the Claude sessions of both roles on the configured backend. `ensure` creates a Session with its role's model. `install` follows backend events and binds prompts, skills and tools for managed Sessions.
 
-`prompt` delivers once per request id. `relay` and `notify` enqueue main-Session messages handled by the `relay` and `notice` effects. `src/app/notices.ts` defines their content; `delivery` checks whether a message arrived.
+`prompt` delivers once per request id. `unconsumed` hands out, once, the messages a Session's process was written and ended without taking into its history: the ClaudeExecutor sends a worker's again, and Sessions relays the main Session's again. `relay` and `notify` enqueue main-Session messages handled by the `relay` and `notice` effects.
+
+`hold` (`BudgetHold`, `src/app/retry-health.ts`) holds all Claude work after a session hit the subscription's usage limit, until it resets. Its end is kept in `usage-hold-until`, so a restart during the hold restores it; one that ended while the host was down is dropped. `src/app/notices.ts` defines their content; `delivery` checks whether a message arrived.
 
 Each model request binds the Session to the current prompt revision. The revisions it used are stored durably: `promptVersion` identifies the active one and `mayRead` restricts which versions a worker can inspect. Registrations are tracked in one map per agent.
 
@@ -302,9 +304,9 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/config.ts` | The machine configuration file: its zod schema, loading, and a `Volatile` view reloaded when the file changes; it never holds secrets |
 | `src/app/server.ts` | `ManagementServer`: the loopback HTTP server for `/orchestrator/api` and the panel's static files, with the Host header check |
 | `src/backend/types.ts` | The `ClaudeBackend` contract: sessions, deliveries, events and results shared by the CLI, SDK and fake backends |
-| `src/backend/profiles.ts` | The worker and router tool profiles: tools, permission rules, the foreground Bash cap and the router's no-wait guard; the isolation settings (sandbox, write block, read and write deny rules, allowed hosts) both backends pass |
+| `src/backend/profiles.ts` | The worker and router tool profiles: tools, permission rules, the foreground Bash cap and the router's no-wait guard; the isolation settings (sandbox, write block, read and write deny rules, allowed hosts, the session's writable package manager cache) both backends pass |
 | `src/backend/ids.ts` | Deterministic message UUIDs, so a retried delivery reuses its identity |
-| `src/backend/errors.ts` | The classification of Claude failures into transient, budget hold and permanent |
+| `src/backend/errors.ts` | The classification of Claude failures into transient, budget hold and permanent; an `error_during_execution` result is permanent (an interrupted turn) unless it carries a passing model API status or error |
 | `src/backend/fake.ts` | `FakeBackend`: a scripted, deterministic backend for tests |
 | `src/backend/host-tools.ts` | Host tools as zod raw shapes and JSON schemas for MCP |
 | `src/infra/subprocess.ts` | `LocalSubprocess`: spawning with abort, timeout, an output cap and credential-shaped variables removed |
@@ -512,6 +514,7 @@ A generated column is computed from its row's JSON and is empty outside its set,
 | Prompt versions | `prompt-revision`, `prompt-version:<n>` |
 | Main Session | `master-id` |
 | Takeover | `takeover:<ticket id>`, set while a person has taken the Ticket's Session over (Executor) |
+| Usage limit hold | `usage-hold-until`, when the hold on all Claude work ends (Sessions) |
 | Session prompt history | `session-prompts:<session id>` |
 | Source state | Read positions such as `github-cursor:<number>`, PR CI fingerprints and seen Feishu-topic messages; keys begin with the kind or `thread-` plus a Thread key |
 | Display names | `source-labels:<source id>` |

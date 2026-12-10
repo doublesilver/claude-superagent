@@ -34,9 +34,9 @@ export const KV = {
   /**
    * Sessions: prompt revisions each Session has worked under, ordered oldest first (the last entry, `.at(-1)`, is its active
    * revision); the Claude session uuid of a logical session key; the uuids of messages the session took into history, oldest
-   * first and bounded; and the usage its latest result reported.
+   * first and bounded; the usage its latest result reported; and when the usage limit hold on all Claude work ends (ISO).
    */
-  sessions: { prompts: family<number[], [session: string]>('session-prompts:'),
+  sessions: { hold: record<string>('usage-hold-until'), prompts: family<number[], [session: string]>('session-prompts:'),
     claude: family<string, [key: string]>('claude-session:'),
     delivered: family<string[], [key: string]>('delivered:'),
     usage: family<{ costUsd: number; modelUsage: unknown; at: string }, [key: string]>('usage:') },
