@@ -79,14 +79,14 @@ it('reads the chat around a message by time: five before it, the message and fiv
     .mockResolvedValueOnce({ items: [0, 1, 2].map(item), has_more: false })
   const ref = { ...event, at: new Date(at).toISOString() }
   const around = await feishuRead(commands, ref, 'feishu/source/around', 20)
-  expect(around).toMatchObject({ status: 'available', next_resource: 'feishu/source/around/older' })
+  expect(around).toMatchObject({ status: 'available', next_resource: 'feishu/source/around/test-older' })
   expect('messages' in around && around.messages.map(message => [message.id, message.text]))
     .toEqual([-5, -4, -3, -2, -1, 0, 1, 2].map(n => [`om_${n}`, `message ${n}`]))
   const params = (call: number) => JSON.parse(lark.mock.calls[call]![0].at(-1)!) as Record<string, unknown>
   expect(params(1)).toMatchObject({ container_id: 'oc_chat', sort_type: 'ByCreateTimeDesc', end_time: String(at / 1000), page_size: 6 })
   expect(params(2)).toMatchObject({ sort_type: 'ByCreateTimeAsc', start_time: String(at / 1000), page_size: 6 })
   lark.mockResolvedValueOnce({ items: [source] }).mockResolvedValueOnce({ items: [-6, -7].map(item), has_more: false })
-  const earlier = await feishuRead(commands, ref, 'feishu/source/around/older', 20)
+  const earlier = await feishuRead(commands, ref, 'feishu/source/around/test-older', 20)
   expect('messages' in earlier && earlier.messages.map(message => message.id)).toEqual(['om_-7', 'om_-6'])
   expect(params(4)).toMatchObject({ page_token: 'test-older', page_size: 10 })
 })
