@@ -37,7 +37,15 @@ export interface CliBackendOptions {
   /** How long `open` waits for the CLI to answer its first control request. */
   startTimeoutMs?: number
   now?: () => Date
+  /** How long a worker session may sit idle (no turn, no background task) before its process is closed; default 120000, 0 turns it off. The next `open` resumes it. */
+  idleTtlMs?: number
+  /** Replaceable timer for the idle TTL, for tests: runs `run` after `ms` and returns the function that cancels it; default `setTimeout` (unref'd). */
+  schedule?: (run: () => void, ms: number) => () => void
 }
+/** Default idle TTL of a worker session's process (PORT-PLAN 3.3). */
+const DEFAULT_IDLE_TTL_MS = 120_000
+/** How long the idle close waits for the process to end on SIGINT before SIGTERM. */
+const IDLE_CLOSE_GRACE_MS = 5000
 const FALLBACK_MODELS = [{ id: 'opus', label: 'Opus' }, { id: 'sonnet', label: 'Sonnet' }, { id: 'haiku', label: 'Haiku' }]
 const quote = (word: string): string => /^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replaceAll("'", `'\\''`)}'`
 const safeName = (key: string): string => key.replace(/[^A-Za-z0-9._-]/g, '_')
@@ -54,6 +62,8 @@ class CliSession implements SessionHandle {
   private readonly injected = new Set<string>()
   private readonly tasks = new Map<string, TaskInfo>()
   private readonly controls = new Map<string, { resolve: (response: unknown) => void; reject: (error: Error) => void }>()
+  /** Cancels the armed idle timer; set while the session is idle with no task. */
+  private cancelIdle: (() => void) | undefined
   private waiters: { resolve: () => void; reject: (error: unknown) => void }[] = []
   private lastText = ''
   private requests = 0
@@ -90,6 +100,7 @@ class CliSession implements SessionHandle {
       const response = await this.control({ subtype: 'initialize' }, timeoutMs)
       if (this.closing) throw new Error(`session ${this.key} was closed while starting`)
       this.state = 'idle'
+      this.rearm()
       this.announced = true
       const info = response as { claude_code_version?: string; models?: unknown } | undefined
       this.owner.setModels(info?.models)
@@ -119,6 +130,7 @@ class CliSession implements SessionHandle {
       this.outstanding.add(message.uuid)
       if (this.state === 'idle') this.state = 'running'
     }
+    this.rearm()
     await this.write(frame)
   }
   async interrupt(): Promise<void> {
@@ -138,6 +150,7 @@ class CliSession implements SessionHandle {
   /** SIGINT ends the process cleanly (W0 #6); SIGTERM follows after `graceMs`, SIGKILL if that is ignored too. */
   async close(options: { graceMs: number }): Promise<void> {
     if (this.closing) return this.exited
+    this.cancelIdle?.()
     this.state = 'closing'
     this.child.kill('SIGINT')
     const term = setTimeout(() => { this.child.kill('SIGTERM') }, options.graceMs)
@@ -184,7 +197,26 @@ class CliSession implements SessionHandle {
     if (!frame) return
     for (const signal of this.translator.translate(frame)) this.onSignal(signal)
   }
+  /**
+   * (Re)starts the idle countdown while nothing runs: no turn, no background task (which includes those a worker handed to a person).
+   * Only worker sessions count down; the main Session also takes notices that are dropped while it is not running.
+   * Any signal restarts it, and expiry re-checks, so a turn or task that began meanwhile keeps the process.
+   */
+  private rearm(): void {
+    this.cancelIdle?.()
+    this.cancelIdle = undefined
+    const ttl = this.owner.idleTtlMs
+    if (ttl <= 0 || this.spec.role !== 'worker' || this.state !== 'idle' || this.tasks.size) return
+    this.cancelIdle = this.owner.schedule(() => {
+      this.cancelIdle = undefined
+      if (this.state === 'idle' && !this.tasks.size) void this.close({ graceMs: IDLE_CLOSE_GRACE_MS })
+    }, ttl)
+  }
   private onSignal(signal: Signal): void {
+    this.dispatch(signal)
+    this.rearm()
+  }
+  private dispatch(signal: Signal): void {
     switch (signal.type) {
       case 'control-response': {
         const pending = this.controls.get(signal.requestId)
@@ -239,6 +271,7 @@ class CliSession implements SessionHandle {
   }
   private onExit(code: number | null, signal: string | null, spawnError?: string, detail?: string): void {
     if (this.state === 'closed') return
+    this.cancelIdle?.()
     const clean = this.state === 'idle' && code === 0
     const requested = this.state === 'closing'
     this.state = 'closed'
@@ -268,6 +301,10 @@ export class CliBackend implements ClaudeBackend {
   readonly spawn: typeof nodeSpawn
   /** @internal */
   readonly now: () => Date
+  /** @internal */
+  readonly idleTtlMs: number
+  /** @internal */
+  readonly schedule: (run: () => void, ms: number) => () => void
   private readonly runDir: string
   private readonly configDir: string
   private readonly hookCommand: readonly string[]
@@ -283,6 +320,8 @@ export class CliBackend implements ClaudeBackend {
     this.command = options.command ?? ['claude']
     this.spawn = options.spawn ?? nodeSpawn
     this.now = options.now ?? (() => new Date())
+    this.idleTtlMs = options.idleTtlMs ?? DEFAULT_IDLE_TTL_MS
+    this.schedule = options.schedule ?? ((run, ms) => { const timer = setTimeout(run, ms); timer.unref(); return () => { clearTimeout(timer) } })
     this.runDir = join(options.stateDir, 'run')
     this.configDir = options.claudeConfigDir ?? process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), '.claude')
     this.hookCommand = options.hookCommand ?? [process.execPath, fileURLToPath(new URL('./hook-bash.js', import.meta.url))]

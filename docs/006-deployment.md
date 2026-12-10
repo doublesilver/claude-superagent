@@ -114,6 +114,7 @@ Edit the plist: replace `/Users/superagent` and `claude-superagent` paths if you
 | `port` | Panel and API port on `127.0.0.1`. Default 4317 |
 | `backend` | `cli` (default) or `sdk` |
 | `claudePath` | The `claude` executable, for `cli`. Default `claude` |
+| `idleTtlMs` | How long, in milliseconds, a worker's `claude` process may sit idle (no turn, no background task) before it is closed; the next input resumes it with `--resume`. Default 120000, 0 keeps processes open. Read at startup, `cli` backend only |
 | `models` | `orchestrator` (default `opus`) and `worker` (default `sonnet`) |
 | `limits` | `promptMaxChars`, `admissionContextMaxPages`, `admissionContextTimeoutMs`: the largest saved prompt configuration, and how many Thread pages one assessment reads within what time |
 | `sources.feishu.enabled` | Turns the Feishu Source on |

@@ -18,7 +18,7 @@ afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
 describe('configuration file', () => {
   it('takes the plan\'s defaults from an empty or missing file', () => {
     const config = loadConfig(join(dir, 'absent.json'))
-    expect(config).toMatchObject({ port: 4317, backend: 'cli', claudePath: 'claude', models: { orchestrator: 'opus', worker: 'sonnet' },
+    expect(config).toMatchObject({ port: 4317, backend: 'cli', claudePath: 'claude', idleTtlMs: 120000, models: { orchestrator: 'opus', worker: 'sonnet' },
       limits: { promptMaxChars: 100000, admissionContextMaxPages: 10, admissionContextTimeoutMs: 15000 }, sources: { feishu: { enabled: false } } })
     expect(config.stateDir).toMatch(/^\/.*claude-superagent$/)
     expect(parseConfig({})).toEqual(config)
@@ -32,7 +32,7 @@ describe('configuration file', () => {
     expect(() => parseConfig({ anthropicApiKey: 'x' })).toThrow('anthropicApiKey')
   })
   it('rejects values outside their bounds', () => {
-    for (const bad of [{ stateDir: 'relative' }, { stateDir: '~/x' }, { port: 0 }, { port: 70000 }, { backend: 'api' }, { limits: { promptMaxChars: 10 } }])
+    for (const bad of [{ stateDir: 'relative' }, { stateDir: '~/x' }, { port: 0 }, { port: 70000 }, { backend: 'api' }, { limits: { promptMaxChars: 10 } }, { idleTtlMs: -1 }, { idleTtlMs: 1.5 }])
       expect(() => parseConfig(bad), JSON.stringify(bad)).toThrow('invalid')
   })
   it('reports unreadable JSON by file', () => {

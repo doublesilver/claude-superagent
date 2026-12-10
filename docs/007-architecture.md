@@ -429,13 +429,14 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/policy-restart.spec.ts` | An idle main Session restarts with the new Policy before its next delivery; a running turn keeps its own |
 | `tests/config-example.spec.ts` | `examples/config.example.json` against the configuration schema |
 | `tests/host-tools.spec.ts` | Every host tool: unique names and schemas that convert to MCP raw shapes, with the strict checks applied when run |
-| `tests/backend-cli.spec.ts` | `CliBackend` on a fake `claude` that replays recorded frames: the contract, arguments, environment guards and login checks |
+| `tests/backend-cli.spec.ts` | `CliBackend` on a fake `claude` that replays recorded frames: the contract, arguments, environment guards and login checks, and the idle TTL on a fake clock |
 | `tests/backend-sdk.spec.ts` | `SdkBackend` on an injected `query`: the contract and its options |
 | `tests/mcp-http.spec.ts` | The host MCP server: tokens and the separation of main and worker tools |
 | `tests/executor.spec.ts` | Background work, handoff, the reserved slot and retries of `ClaudeExecutor` |
 | `tests/backend-contract.spec.ts` | The `ClaudeBackend` contract suite, run against `FakeBackend` |
 | `tests/backend-errors.spec.ts` | One case per row of the failure classification |
 | `tests/profiles.spec.ts` | The worker and router tool profiles |
+| `tests/takeover.spec.ts` | Takeover of a Ticket's Session: its route, a busy turn left to end, Inputs held and delivered on release, the flag kept across a restart |
 | `tests/config.spec.ts` | The configuration file: defaults, refused keys and reloads |
 | `tests/subprocess.spec.ts` | Spawning: removed credentials, timeouts and aborts |
 | `tests/server.spec.ts` | The management server: Host and origin checks, static path escapes and routes not yet wired |
@@ -508,6 +509,7 @@ A generated column is computed from its row's JSON and is empty outside its set,
 | Settings versions | `settings-revision`, `settings-version:<n>`, `settings-block-revision:<block>`; snapshots include origin, Policy version and affected Tickets |
 | Prompt versions | `prompt-revision`, `prompt-version:<n>` |
 | Main Session | `master-id` |
+| Takeover | `takeover:<ticket id>`, set while a person has taken the Ticket's Session over (Executor) |
 | Session prompt history | `session-prompts:<session id>` |
 | Source state | Read positions such as `github-cursor:<number>`, PR CI fingerprints and seen Feishu-topic messages; keys begin with the kind or `thread-` plus a Thread key |
 | Display names | `source-labels:<source id>` |

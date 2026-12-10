@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
-import { CliBackend } from '../src/backend/cli.ts'
+import { CliBackend, type CliBackendOptions } from '../src/backend/cli.ts'
 import { classify } from '../src/backend/errors.ts'
 import type { TurnScript } from '../src/backend/fake.ts'
 import { decideBash, hookOutput, parseHookArgs } from '../src/backend/hook-bash.ts'
@@ -13,7 +13,7 @@ import { messageUuid, sessionUuid } from '../src/backend/ids.ts'
 import { NO_WAIT_MAX_TIMEOUT_MS, ROUTER_PROFILE, WORKER_PROFILE } from '../src/backend/profiles.ts'
 import { parseFrame, StreamTranslator, type Frame, type Signal } from '../src/backend/stream-json.ts'
 import type { BackendEvent, OutboundMessage } from '../src/backend/types.ts'
-import { sleep, waitUntil } from './fixtures/async.ts'
+import { deferred, sleep, waitUntil } from './fixtures/async.ts'
 import { describeBackendContract, specFor, type BackendHarness } from './fixtures/backend-contract.ts'
 
 const here = (path: string) => fileURLToPath(new URL(path, import.meta.url))
@@ -22,7 +22,7 @@ const SECRET_PATH = '/secrets/superagent/secrets.env'
 const dirs: string[] = []
 
 /** A CliBackend whose child is fake-claude; `script` writes the turn scripts the fake reads from the run directory. */
-function harnessFor(options: { spawnError?: boolean } = {}): BackendHarness & { dir: string; run: string; backend: CliBackend } {
+function harnessFor(options: { spawnError?: boolean } & Pick<CliBackendOptions, 'idleTtlMs' | 'schedule'> = {}): BackendHarness & { dir: string; run: string; backend: CliBackend } {
   const dir = mkdtempSync(join(tmpdir(), 'cli-backend-'))
   dirs.push(dir)
   const work = join(dir, 'work'), run = join(dir, 'state', 'run')
@@ -35,7 +35,8 @@ function harnessFor(options: { spawnError?: boolean } = {}): BackendHarness & { 
     return child
   }) as typeof spawn
   const backend = new CliBackend({ stateDir: join(dir, 'state'), command: [process.execPath, FAKE], claudeConfigDir: join(dir, 'config'), spawn: fakeSpawn,
-    hookCommand: ['/opt/hook dir/node', 'hook-bash.js'], secretPaths: [SECRET_PATH] })
+    hookCommand: ['/opt/hook dir/node', 'hook-bash.js'], secretPaths: [SECRET_PATH],
+    ...options.idleTtlMs === undefined ? {} : { idleTtlMs: options.idleTtlMs }, ...options.schedule ? { schedule: options.schedule } : {} })
   let gates = 0
   const scriptFile = (key: string) => join(run, `${key}.script.json`)
   return { dir, run, backend,
@@ -238,6 +239,81 @@ describe('CliBackend failure signals', () => {
     await sleep(20)
     expect(await handle.stopTask('bg')).toBe(false)
     await h.cleanup()
+  })
+})
+
+/** A fake clock for the idle timer: `schedule` records each timer, `fire` runs the ones still armed. */
+function fakeClock() {
+  const timers = new Set<{ run: () => void; ms: number }>()
+  const schedule: NonNullable<CliBackendOptions['schedule']> = (run, ms) => {
+    const timer = { run, ms }
+    timers.add(timer)
+    return () => { timers.delete(timer) }
+  }
+  return { schedule, armed: () => [...timers], fire() { for (const timer of [...timers]) { timers.delete(timer); timer.run() } } }
+}
+
+describe('CliBackend idle TTL', () => {
+  it('closes an idle worker after the default 2 minutes and resumes it on the next open', async () => {
+    const clock = fakeClock()
+    const h = harnessFor({ schedule: clock.schedule })
+    const events: BackendEvent[] = []
+    h.backend.on(event => { events.push(event) })
+    const handle = await h.backend.open(specFor(), [], new AbortController().signal)
+    expect(clock.armed().map(timer => timer.ms)).toEqual([120_000])
+    await handle.send(text('a'))
+    // A running turn holds the process: no timer counts down meanwhile.
+    expect(clock.armed()).toEqual([])
+    await handle.whenIdle()
+    expect(clock.armed().map(timer => timer.ms)).toEqual([120_000])
+    clock.fire()
+    await waitUntil(() => handle.status() === 'closed' && h.backend.get(KEY) === undefined)
+    expect(events.at(-1)).toMatchObject({ type: 'exited', key: KEY })
+    expect(events.at(-1)).not.toHaveProperty('error')
+    await h.backend.open(specFor(), [], new AbortController().signal)
+    expect(valueAfter(invocation(h.run).argv, '--resume')).toBe(sessionUuid(KEY))
+    await h.cleanup()
+  })
+  it('never closes a worker that runs a background task, and counts down again once the task ends', async () => {
+    const clock = fakeClock()
+    const h = harnessFor({ schedule: clock.schedule, idleTtlMs: 5000 })
+    h.script(KEY, [{ tasks: [{ id: 'bg', afterTurn: true }] }])
+    const handle = await h.backend.open(specFor(), [], new AbortController().signal)
+    await handle.send(text('a'))
+    await handle.whenIdle()
+    expect(handle.runningTasks()).toHaveLength(1)
+    expect(clock.armed()).toEqual([])
+    await h.finishTask(KEY, 'bg')
+    await waitUntil(() => clock.armed().length === 1)
+    expect(clock.armed()[0]!.ms).toBe(5000)
+    await h.cleanup()
+  })
+  it('re-checks at expiry: a turn that started after the timer was armed keeps the process', async () => {
+    const clock = fakeClock()
+    const h = harnessFor({ schedule: clock.schedule })
+    const gate = deferred()
+    h.script(KEY, [{ gate: gate.promise }])
+    const handle = await h.backend.open(specFor(), [], new AbortController().signal)
+    const [stale] = clock.armed()
+    await handle.send(text('a'))
+    stale!.run()
+    await sleep(30)
+    expect(handle.status()).toBe('running')
+    gate.resolve()
+    await handle.whenIdle()
+    expect(handle.status()).toBe('idle')
+    expect(clock.armed()).toHaveLength(1)
+    await h.cleanup()
+  })
+  it('leaves the main Session and a backend with the TTL turned off alone', async () => {
+    const clock = fakeClock()
+    const h = harnessFor({ schedule: clock.schedule })
+    await h.backend.open({ ...specFor('orchestrator-m'), role: 'orchestrator' }, [], new AbortController().signal)
+    expect(clock.armed()).toEqual([])
+    const off = harnessFor({ schedule: clock.schedule, idleTtlMs: 0 })
+    await off.backend.open(specFor(), [], new AbortController().signal)
+    expect(clock.armed()).toEqual([])
+    await h.cleanup(); await off.cleanup()
   })
 })
 

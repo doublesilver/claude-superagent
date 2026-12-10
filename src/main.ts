@@ -29,7 +29,7 @@ interface Running { runtime: Runtime; server: ManagementServer; stopSources: (()
 
 /** Builds the backend the configuration names; the CLI backend runs `claudePath` with no API key in its environment. */
 function backendOf(config: SuperagentConfig): ClaudeBackend {
-  return config.backend === 'cli' ? new CliBackend({ stateDir: config.stateDir, command: [config.claudePath] }) : new SdkBackend()
+  return config.backend === 'cli' ? new CliBackend({ stateDir: config.stateDir, command: [config.claudePath], idleTtlMs: config.idleTtlMs }) : new SdkBackend()
 }
 
 async function boot(config: Volatile<SuperagentConfig>, configFile: string, backend: ClaudeBackend, restart: () => void): Promise<Running> {

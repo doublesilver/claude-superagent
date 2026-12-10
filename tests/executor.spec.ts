@@ -53,7 +53,7 @@ function setup(max = 3) {
     relay: vi.fn(), holds: vi.fn(async () => false),
   }
   const open = () => [...tickets.values()].filter(ticket => !ticket.ended)
-  const store = { tickets: { get: (id: string) => tickets.get(id), open, list: () => [...tickets.values()] }, triggers: { get: () => undefined }, set: vi.fn(),
+  const store = { tickets: { get: (id: string) => tickets.get(id), open, list: () => [...tickets.values()] }, triggers: { get: () => undefined }, get: () => undefined, set: vi.fn(), delete: vi.fn(),
     settings: () => ({ executor: { maxWorkers: max, prepare: '' }, policy: { rules: [] } }), atomic: (work: () => void) => { work() }, afterCommit: (work: () => void) => { work() } }
   const health = { get: () => undefined, set: vi.fn() }
   const executor = new ClaudeExecutor({ backend, subprocess: {} as never, engine: engine as never, store: store as never,

@@ -3,6 +3,7 @@
   "port": 4317,
   "backend": "cli",
   "claudePath": "claude",
+  "idleTtlMs": 120000,
   "models": { "orchestrator": "opus", "worker": "sonnet" },
   "limits": { "promptMaxChars": 100000, "admissionContextMaxPages": 10, "admissionContextTimeoutMs": 15000 },
   "sources": { "feishu": { "enabled": false } }

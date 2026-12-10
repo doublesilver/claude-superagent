@@ -55,7 +55,7 @@ it('shows a Ticket with its stage, its Mandate details with the Trigger and Deci
   await click(all('.dt-open').find(button => button.textContent === '修复回归')!)
   expect(document.querySelector('.dt-page-title h2')?.textContent).toBe('修复回归')
   // Progress is in the Channels and the Session, so the page has no report section.
-  expect(all('.dt-section-title').map(title => title.querySelector('.dt-section-name')?.textContent)).toEqual(['授权详情', '未送达的输入', '订阅的线程'])
+  expect(all('.dt-section-title').map(title => title.querySelector('.dt-section-name')?.textContent)).toEqual(['接管会话', '授权详情', '未送达的输入', '订阅的线程'])
   expect(document.querySelector('.dt-status-line .dt-stage')?.textContent).toBe(zh.executingLabel)
   expect(document.querySelector('.dt-status-line .dt-stage .dt-spinner')).not.toBeNull()
   // A Thread this Ticket follows reads as subscribed on its page, though no other Ticket follows it.
@@ -221,4 +221,22 @@ it('sends one stop for a double click on Confirm', async () => {
   const confirm = find(zh.confirm)
   await act(async () => { confirm.click(); confirm.click() })
   expect(server.requests.filter(request => request.path === 'tickets/t1/stop')).toHaveLength(1)
+})
+
+it('takes a Ticket\'s Session over from its page, shows the resume command and what is held, and gives it back', async () => {
+  await mount()
+  await click('修复回归')
+  const toggle = find(zh.takeoverSwitch, '[role="switch"]')
+  expect(toggle.getAttribute('aria-checked')).toBe('false')
+  expect(text()).toContain(zh.takeoverOff)
+  expect(text()).not.toContain('claude --resume')
+  await click(toggle)
+  expect(server.requests.find(request => request.path === 'tickets/t1/takeover')).toMatchObject({ method: 'POST', body: { on: true } })
+  expect(find(zh.takeoverSwitch, '[role="switch"]').getAttribute('aria-checked')).toBe('true')
+  expect(text()).toContain('claude --resume 8f1c2d3e-0000-4000-8000-000000000001')
+  expect(text()).toContain(zh.takeoverOn)
+  expect(text()).toContain(zh.inputTakeoverHint)
+  await click(find(zh.takeoverSwitch, '[role="switch"]'))
+  expect(server.requests.filter(request => request.path === 'tickets/t1/takeover').at(-1)).toMatchObject({ body: { on: false } })
+  expect(text()).not.toContain('claude --resume')
 })

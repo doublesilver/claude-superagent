@@ -40,6 +40,8 @@ export const KV = {
     claude: family<string, [key: string]>('claude-session:'),
     delivered: family<string[], [key: string]>('delivered:'),
     usage: family<{ costUsd: number; modelUsage: unknown; at: string }, [key: string]>('usage:') },
+  /** Executor: tickets whose Session a person took over (`true`), for which the host runs no process and delivers no Input until released. */
+  executor: { takeover: family<true, [ticket: string]>('takeover:') },
   /** Schema 11 migration: legacy main-Session queues imported into the effect table. */
   queues: { relays: record<{ id: string; text: string }[]>('relay-queue'), unsubscribed: record<string[]>('subscription-results'),
     prompts: record<number | null>('prompt-notification'), settings: record<number | null>('settings-notification') },

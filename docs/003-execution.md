@@ -66,7 +66,15 @@ The port keeps the rules above and the Ticket's own state, but Claude Code does 
 - **Subagent shell rules.** The original gave subagents a 60-second background rule of their own. Here Claude Code decides, and the 5-second cap is not verified for them.
 - **Tool output.** The original pruned old tool results at 8192 characters. Claude Code's own output limits apply instead.
 - **Isolation.** Blocked commands are still denied by name, so a program run by absolute path gets past them, as before. The boundary that holds is the dedicated macOS user, the sandbox and the Read deny rules described in the deployment guide.
-- **Taking over a Session.** A person can run `claude --resume <id>` from the panel's transcript page. What happens when this overlaps the host's own process for the same Session is not verified, and the panel has no takeover switch.
+- **Taking over a Session.** What happens when a person and the host write to the same Claude session file at once is not verified, so the host never lets them overlap: see Taking over a Session below.
+
+### Idle processes
+
+A worker's `claude` process that is idle, with no running turn, no running background task and no task left to a person at a handoff, is closed after `idleTtlMs` (machine configuration, default 2 minutes, 0 keeps it). The next delivery starts it again with `--resume`, under the prompt revision then current, and the restart costs the time Claude Code needs to start and load its MCP server, which is not measured here. The count starts again at any activity of the Session. The main Session is not closed this way, because notices for it are dropped while it is not running. The SDK backend does not close idle sessions.
+
+### Taking over a Session
+
+A person who wants to work in a Ticket's Executor Session turns on **Take the Session over** on the Ticket page and runs the `claude --resume <session id>` command shown there. Turning it on stores a flag (key `takeover:<ticket id>`, kept across restarts) and closes the Session's process once its running turn ended; a turn is never cut, and the page shows the takeover as pending until the process is gone. Background tasks end with the process. While the flag is on, no process of the Session is started, and launches and Input deliveries wait: Inputs stay on the Ticket as undelivered, as while processing is paused, and a transient-failure retry waits. Turning it off queues the held launch or deliveries, and the next delivery resumes the Session, which then holds what the person did in it. A person who works in the Session without the switch is not stopped, but the host may then start its own process in it.
 
 ### Preparing a Ticket directory
 

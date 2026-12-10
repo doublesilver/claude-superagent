@@ -61,7 +61,7 @@ it('reads a limit changed in the configuration file without a restart', async ()
 it('wires the CLI backend on claudePath, the configured role models, and the Feishu Source only when enabled', async () => {
   write({ backend: 'cli', claudePath: '/opt/claude/bin/claude', models: { orchestrator: 'haiku' }, sources: { feishu: { enabled: true } } })
   const { exit } = await started()
-  expect(made.backends.map(backend => backend.options)).toEqual([{ stateDir: join(directory, 'state'), command: ['/opt/claude/bin/claude'] }])
+  expect(made.backends.map(backend => backend.options)).toEqual([{ stateDir: join(directory, 'state'), command: ['/opt/claude/bin/claude'], idleTtlMs: 120000 }])
   const { options } = made.runtimes.at(-1)!
   expect(options).toMatchObject({ claude: ['/opt/claude/bin/claude'], logger: console })
   expect(options.models!()).toEqual({ orchestrator: 'haiku', worker: 'sonnet' })

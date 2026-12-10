@@ -16,6 +16,8 @@ export const ConfigSchema = z.strictObject({
   port: z.number().int().min(1).max(65535).default(4317),
   backend: z.enum(['cli', 'sdk']).default('cli'),
   claudePath: z.string().min(1).default('claude'),
+  /** How long a worker's `claude` process may sit idle before it is closed and resumed by the next delivery; 0 keeps it. Read at startup. */
+  idleTtlMs: range(LIMITS.idleTtlMs).default(120000),
   models: z.strictObject({ orchestrator: z.string().min(1).default('opus'), worker: z.string().min(1).default('sonnet') }).prefault({}),
   limits: z.strictObject({
     promptMaxChars: range(LIMITS.promptMaxChars).default(100000),

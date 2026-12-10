@@ -7,6 +7,7 @@ import type { AssessmentOutcome, Assignment, EngineForExecutor, Execution, Execu
 import type { Machine } from '../deployment.ts'
 import { classify } from '../backend/errors.ts'
 import type { BackendEvent, ClaudeBackend, SessionHandle } from '../backend/types.ts'
+import { KV } from '../kv.ts'
 import type { Subprocess } from '../infra/subprocess.ts'
 import { runAsWorker, verifyDirectory } from '../infra/environment.ts'
 import type { Settings } from '../policy.ts'
@@ -32,6 +33,8 @@ const TRANSIENT_TRIES = 3, TRANSIENT_BACKOFF_MS = 15_000
 const BACKGROUND_LIMIT_MS = 30 * 60_000
 /** How long a host stop waits for the workers' background work to stop. */
 const SHUTDOWN_STOP_MS = 10_000
+/** How long a takeover waits for the process to end on SIGINT before SIGTERM. */
+const TAKEOVER_CLOSE_MS = 5000
 /** How long a worker that goes on after a passing failure waits for a worker slot, or for processing to resume, between looks. */
 const SLOT_WAIT_MS = 5000
 /** True when an input comes from a person (a non-context human trigger or a direct text input such as a status request). */
@@ -64,7 +67,7 @@ export interface ExecutorHost {
   /** Where the Executor reports what happened to Assignments and Inputs. */
   readonly engine: Pick<EngineForExecutor, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'turnEnded' | 'deliveryFailed' | 'report'
     | 'assignmentInterrupted'>
-  readonly store: Pick<Store, 'tickets' | 'triggers' | 'set' | 'settings' | 'atomic' | 'afterCommit'>
+  readonly store: Pick<Store, 'tickets' | 'triggers' | 'get' | 'set' | 'delete' | 'settings' | 'atomic' | 'afterCommit'>
   /** Durable effect queue through which launches and input deliveries run. */
   readonly effects: Pick<Effects, 'enqueue' | 'handle'>
   /** The `worker` health entry, which reports whether background worker event handling failed. */
@@ -227,6 +230,8 @@ export class ClaudeExecutor implements Executor {
    * The ticket does not record such a message, and the backend tells it apart only as a `consumed` uuid the host never sent.
    */
   private readonly personal = new Map<string, string>()
+  /** Tickets whose Session is waiting to be closed for a takeover. */
+  private readonly releasing = new Set<string>()
   /** Tickets whose worker went idle and whose look at it has not yet started, so several turn ends before the idle make one look. */
   private readonly idling = new Set<string>()
   /** The timers of workers that go on after a passing failure, which dispose clears. */
@@ -278,6 +283,8 @@ export class ClaudeExecutor implements Executor {
     const ticket = this.host.store.tickets.get(ticketId)
     const assignment = ticket && latestAssignment(ticket)
     if (!ticket || !liveTicket(ticket) || assignment?.id !== assignmentId || assignment.state !== 'pending') return
+    // The Assignment stays pending; releasing the takeover launches it.
+    if (this.takenOver(ticketId)) return
     this.slots.reserve(ticketId, 'launch')
     try { await this.launch(ticket, assignment); this.transient.delete(`launch:${assignmentId}`) }
     catch (error) {
@@ -297,6 +304,7 @@ export class ClaudeExecutor implements Executor {
   private async deliverQueued(ticketId: string): Promise<void> {
     // A stop of the worker's background work ends with a cancel, which would drop what is delivered meanwhile.
     await this.stopped(ticketId)
+    if (this.takenOver(ticketId)) return
     const first = this.host.store.tickets.get(ticketId)
     const target = first && liveTicket(first) ? runningAssignment(first) : undefined
     if (!first || !target || !first.undelivered.length) return
@@ -306,7 +314,7 @@ export class ClaudeExecutor implements Executor {
         const ticket = this.host.store.tickets.get(ticketId)
         const assignment = ticket && liveTicket(ticket) ? runningAssignment(ticket) : undefined
         const inputId = ticket?.undelivered[0]
-        if (!ticket || !assignment || inputId === undefined) return
+        if (!ticket || !assignment || inputId === undefined || this.takenOver(ticketId)) return
         // Waking an idle worker reserves a slot (including the extra slot reserved for human follow-ups).
         const sessionId = workerSessionId(ticketId)
         if (!woken && !this.running(ticket)) {
@@ -399,6 +407,46 @@ export class ClaudeExecutor implements Executor {
       .filter((handle): handle is SessionHandle => handle !== undefined)
     this.left.clear(); this.personal.clear()
     await until(Promise.allSettled(handles.map(handle => handle.close({ graceMs: SHUTDOWN_STOP_MS }))), undefined, SHUTDOWN_STOP_MS)
+  }
+  /** Whether a person took over `ticketId`'s Session: no process of it runs and no Input reaches it until released. */
+  takenOver(ticketId: string): boolean { return this.host.store.get(KV.executor.takeover(ticketId)) === true }
+  /** Whether `ticketId` is taken over, and whether its process still runs, waiting for its turn to end before it closes. */
+  takeoverState(ticketId: string): { on: boolean; pending: boolean } {
+    const on = this.takenOver(ticketId), handle = on ? this.host.backend.get(workerSessionId(ticketId)) : undefined
+    return { on, pending: !!handle && handle.status() !== 'closed' }
+  }
+  /**
+   * Hands `ticketId`'s Session to a person (`on`), who works in it with `claude --resume <uuid>`, or takes it back. The flag is stored,
+   * so a restart keeps it. Taking over closes the Session's process once its running turn ended (its background tasks end with it)
+   * and holds launches and Input deliveries, which stay queued on the ticket; releasing queues them, and the next delivery resumes
+   * the Session with what the person did in it.
+   */
+  takeover(ticketId: string, on: boolean): { on: boolean; pending: boolean } {
+    if (on) { this.host.store.set(KV.executor.takeover(ticketId), true); this.close(ticketId) }
+    else if (this.takenOver(ticketId)) { this.host.store.delete(KV.executor.takeover(ticketId)); this.release(ticketId) }
+    return this.takeoverState(ticketId)
+  }
+  /** Closes the Session of a taken-over ticket once its turn ended. */
+  private close(ticketId: string): void {
+    const handle = this.host.backend.get(workerSessionId(ticketId))
+    if (!handle || this.releasing.has(ticketId)) return
+    this.releasing.add(ticketId)
+    void this.background((async () => {
+      try {
+        await handle.whenIdle()
+        // The idle handling of the turn that just ended reads the live Session first.
+        await new Promise<void>(resolve => { this.after(0, resolve) })
+        if (this.takenOver(ticketId) && this.host.backend.get(workerSessionId(ticketId)) === handle) await handle.close({ graceMs: TAKEOVER_CLOSE_MS })
+      } catch { /* The Session ended meanwhile. */ } finally { this.releasing.delete(ticketId) }
+    })())
+  }
+  /** Queues what a takeover held: the launch of a pending Assignment, or the Inputs waiting for a running one. */
+  private release(ticketId: string): void {
+    const ticket = this.host.store.tickets.get(ticketId)
+    if (!ticket || !liveTicket(ticket)) return
+    const running = runningAssignment(ticket), latest = latestAssignment(ticket)
+    if (running) { if (ticket.undelivered.length) this.deliver(ticket, running) }
+    else if (latest?.state === 'pending' && !waitsForPerson(ticket)) this.start(ticket, latest)
   }
   /** Number of open tickets whose worker holds a worker slot: its turn runs, or its background tasks still run after its turn ended. */
   activeCount(): number { return this.host.store.tickets.open().filter(ticket => this.running(ticket)).length }
@@ -563,7 +611,7 @@ export class ClaudeExecutor implements Executor {
       const ticket = this.host.store.tickets.get(ticketId)
       if (!ticket || !liveTicket(ticket) || runningAssignment(ticket)?.id !== assignmentId) { this.resuming.delete(assignmentId); return }
       // Wait while processing is paused or no wake slot is free.
-      if (this.host.paused()) { this.after(SLOT_WAIT_MS, go); return }
+      if (this.host.paused() || this.takenOver(ticketId)) { this.after(SLOT_WAIT_MS, go); return }
       const sessionId = workerSessionId(ticketId)
       const waking = !this.running(ticket)
       try { if (waking) this.slots.reserve(ticketId, 'wake') } catch (failure) {

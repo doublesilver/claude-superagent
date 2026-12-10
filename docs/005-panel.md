@@ -29,7 +29,7 @@ A dropped message links to its Ticket, or to its Thread when it has no Ticket. T
 
 A human follow-up still owned by an Executor is marked **Delivered to Ticket**, without an Eval. The Thread also shows hand-back reasons and context-only Subscriptions. **Evaluate again** can send that follow-up to Eval, or retry a Trigger with no effective judgement: one filtered by its Source, an unavailable Eval, or a delivered message with neither a non-stop Decision nor an Executor acknowledgement.
 
-Ticket details show the originating Trigger, Decision and reason, scope and Policy version. Assignments and secondary details are folded below the immediate actions. **Retry** is available for failed Input delivery or a Ticket waiting for a person after a blocked or failed Report. Ended Tickets show outcomes such as **Pull request merged** or **Stopped by a person**.
+A Ticket with a Session also shows the takeover switch, its state (off, taken over, or pending while a turn still runs) and the resume command with a copy button; waiting Inputs say when they wait for a takeover. Ticket details show the originating Trigger, Decision and reason, scope and Policy version. Assignments and secondary details are folded below the immediate actions. **Retry** is available for failed Input delivery or a Ticket waiting for a person after a blocked or failed Report. Ended Tickets show outcomes such as **Pull request merged** or **Stopped by a person**.
 
 ## Settings groups
 
@@ -43,7 +43,7 @@ Ticket details show the originating Trigger, Decision and reason, scope and Poli
 
 ## Session transcripts
 
-**Open Session** on a Ticket and **Open main Session** on the overview show a transcript page: the user and assistant messages and the tool calls of the Session's Claude session file, which refreshes while the Session runs. **Copy claude --resume command** puts `claude --resume <session id>` on the clipboard, so a person can continue the Session in a terminal as the OS user that runs the host. What happens when this overlaps the host's own process for the same Session is not verified.
+**Open Session** on a Ticket and **Open main Session** on the overview show a transcript page: the user and assistant messages and the tool calls of the Session's Claude session file, which refreshes while the Session runs. **Copy claude --resume command** puts `claude --resume <session id>` on the clipboard, so a person can continue the Session in a terminal as the OS user that runs the host. The Ticket page has a **Take the Session over** switch for this: it closes the host's own process for the Session after its running turn, holds Input delivery, and shows the command; turning it off resumes delivery (see the Execution document). Without the switch, the host's process and the person's may overlap, which is not verified.
 
 ## Language
 

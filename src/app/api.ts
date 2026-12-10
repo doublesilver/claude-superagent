@@ -40,6 +40,8 @@ export interface Api {
   'GET tickets/:id': { response: TicketPageView }
   'POST tickets/:id/retry': { response: { retried: true } }
   'POST tickets/:id/stop': { response: { stopped: true } }
+  /** A person takes over (`on`) or gives back the ticket's Session; `pending` while its process waits for a running turn to end before it closes. */
+  'POST tickets/:id/takeover': { body: { on: boolean }; response: { on: boolean; pending: boolean } }
   'POST executor/pause': { body: { paused: boolean }; response: { paused: boolean } }
   'PUT settings/:block': { body: { value: unknown; revision: number }; response: { revision: number; restarting: boolean } }
   'GET policy/history': { response: HistoryView }
