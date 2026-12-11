@@ -25,7 +25,7 @@ Workers run unattended with this user's permissions, and a prompt injected throu
 
 1. Create a standard (non-admin) user `superagent` in System Settings > Users & Groups, or with `sysadminctl -addUser superagent -fullName superagent -password - `. Log it in once in the GUI (fast user switching), because launchd runs the service in that user's GUI domain (`gui/<uid>`) and the keychain needs that session. Whether a background-only session can reach the keychain is not verified; keep the GUI session logged in.
 2. Do everything below as that user: log in to Claude Code, sign the bot in to `gh`, clone and build this repository, install the LaunchAgent. Never copy files from the operator's home into it, and never add it to the `admin` group.
-3. Give it no other secrets: no cloud credentials, no SSH keys, no access to the operator's home (macOS home directories are `drwxr-x---` by default; keep it).
+3. Give it no other secrets: no cloud credentials, no SSH keys, no access to the operator's home. A user made with `sysadminctl` or System Settings has `staff` as its primary group, and macOS home directories are `drwxr-x---` with group `staff`, so the dedicated user can read the operator's home: run `chmod 700 ~` as the operator, and check that no other directory it uses is readable by `staff`.
 
 ## Accounts
 
@@ -61,7 +61,7 @@ Claude Code's `apiKeyHelper` setting reads it with `security find-generic-passwo
 
    Sign in as the agent account; the last command prints its login. The token stays in the keychain of the `superagent` user.
 
-   **Operating requirement:** the bot's token must be a fine-grained personal access token limited to the target repositories, with only the permissions the agent needs (contents, issues and pull requests read/write) and no gist or other account-wide scope. A worker's sandbox can reach that token's reach through trustd (below), so its scope is the limit of the damage. Do not run `git` as the agent user inside a ticket clone yourself: the clone's own configuration and hooks are the agent's to write, and `git` run there acts on them with the bot's credentials.
+   **Operating requirement:** use a personal access token (classic) with the `repo` scope, plus `read:org`, which `gh auth login` requires; no `workflow`, `gist`, `admin:*` or `delete_repo`. A fine-grained token does not work here: GitHub's notifications endpoints accept only classic tokens, and a fine-grained token cannot contribute to a repository where its user is a collaborator. A classic token reaches every repository its account can, so the account itself is the limit: keep it a member of the target repositories only, with write access. A worker's sandbox can reach that token's reach through trustd (below). Do not run `git` as the agent user inside a ticket clone yourself: the clone's own configuration and hooks are the agent's to write, and `git` run there acts on them with the bot's credentials.
 3. Safe GitHub defaults: protect the default branch (required reviews, no direct pushes by the bot), keep auto-merge off, and leave the merge command empty in the Delivery requirements prompt section. People merge until the agent's pull requests have been right for a while.
 
 ### Feishu bot (optional)
