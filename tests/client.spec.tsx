@@ -1,81 +1,69 @@
 // @vitest-environment jsdom
-import { act, useState, type ComponentType } from 'react'
+import { act, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
 import { ApiError, caller, usePoll } from '../src/client/api.ts'
-import { apply } from '../src/client/index.tsx'
-import { zh } from '../src/client/locales.ts'
+import { App, DICTIONARIES, LANGS, detectLang, translator } from '../src/client/index.tsx'
+import { en, ko, zh } from '../src/client/locales.ts'
 import { SettingsSchema } from '../src/policy.ts'
 
 declare global { var IS_REACT_ACT_ENVIRONMENT: boolean }
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
-type Entry = { options: { name: string; id?: string; key?: string; order?: number; locale?: string; label?: () => string }; component: ComponentType<Record<string, unknown>> }
-const t = ((key: keyof typeof zh) => zh[key] ?? key) as never
-function fixture(listed: string[]) {
-  const entries: Entry[] = []
-  const dictionaries: Record<string, unknown> = {}
-  const ctx = {
-    slots: { inject: (_name: string, register: () => void) => register(), register: (options: Entry['options'], component: Entry['component']) => { entries.push({ options, component }); return () => {} } },
-    locale: { register: (ns: string, value: unknown) => { dictionaries[ns] = value; return () => {} }, bind: () => t },
-    effect: (effect: () => unknown) => { effect() },
-    sessions: { list: { getSnapshot: () => ({ phase: 'ready', byId: Object.fromEntries(listed.map(id => [id, {}])) }) }, refresh: vi.fn(async () => {}) },
-    uiWorkspace: { openSession: vi.fn() },
-    // Omit config form service so Deployment renders read-only.
-    get: () => undefined,
-  }
-  apply(ctx as never)
-  const entry = (name: string) => entries.find(item => item.options.name === name)!
-  return { ctx, entries, dictionaries, main: entry('main'), nav: entry('sidebar.panellist') }
-}
-async function render(entry: Entry, props: Record<string, unknown>) {
-  const container = document.createElement('div'); document.body.append(container)
-  const root = createRoot(container)
-  await act(async () => { root.render(<entry.component {...props} />) })
-  for (let i = 0; i < 5; i++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
-  return { container, dispose: () => { act(() => { root.unmount() }); container.remove() } }
-}
-const openMaster = async (container: HTMLElement) => {
-  const button = [...container.querySelectorAll('button')].find(item => item.textContent === zh.openMaster)!
-  await act(async () => { button.click() })
-  for (let i = 0; i < 5; i++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
-}
+const SESSION = '6f0c1c1e-2f64-4a0e-9d3b-0c5a8f5d7e11'
 const serve = () => vi.stubGlobal('fetch', vi.fn(async (url: string) => {
   const path = new URL(url, 'http://127.0.0.1').pathname.replace('/orchestrator/api/', '')
   if (path === 'overview') return Response.json({ problems: [], person: [], executor: { running: 0, queued: 0, maxWorkers: 3, idle: 0 }, flow: { triggers: 0, filtered: 0, judged: 0, accepted: 0, evaluating: 0 }, policyVersion: 'v' })
   if (path === 'state') return Response.json({ masterId: 'master', settings: SettingsSchema.parse({}), revisions: { policy: 0, eval: 0, executor: 0 }, sources: [], policy_version: 'v', health: {}, outgoing: [], load: { running: 0, queued: 0 },
-    setup: { machine: { stateDir: '/srv/state', worktreeRoot: '/srv/state/worktrees', blockedCommands: [], promptMaxChars: 100000, admissionContextMaxPages: 10, admissionContextTimeoutMs: 15000 }, problem: null, feishuProblem: null, accounts: null } })
+    setup: { machine: { stateDir: '/srv/state', promptMaxChars: 100000, admissionContextMaxPages: 10, admissionContextTimeoutMs: 15000 }, problem: null, feishuProblem: null, accounts: null } })
+  if (path === 'sessions/master/transcript') return Response.json({ key: 'master', entries: [
+    { type: 'user', session_id: SESSION, message: { role: 'user', content: 'fix the bug' } },
+    { type: 'assistant', session_id: SESSION, message: { role: 'assistant', content: [{ type: 'text', text: 'On it.' }, { type: 'tool_use', name: 'Bash', input: { command: 'ls' } }] } },
+    { type: 'summary', summary: 'not a message' }] })
   return Response.json({ error: 'unavailable' }, { status: 503 })
 }))
-afterEach(() => { vi.unstubAllGlobals() })
+async function render(element: React.ReactElement) {
+  const container = document.createElement('div'); document.body.append(container)
+  const root = createRoot(container)
+  await act(async () => { root.render(element) })
+  for (let i = 0; i < 5; i++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+  return { container, dispose: () => { act(() => { root.unmount() }); container.remove() } }
+}
+const press = async (container: HTMLElement, label: string) => {
+  const button = [...container.querySelectorAll('button')].find(item => item.textContent === label)!
+  await act(async () => { button.click() })
+  for (let i = 0; i < 5; i++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+}
+afterEach(() => { vi.unstubAllGlobals(); sessionStorage.clear() })
 
-it('registers a localized main panel, sidebar entry and Plugin Manager row page, and no settings section', () => {
-  const { entries, dictionaries, main, nav } = fixture([])
-  expect(entries.map(entry => entry.options.name)).toEqual(['main', 'sidebar.panellist', 'plugins.row.config'])
-  expect(entries[2]!.options).toMatchObject({ key: 'dsh-superagent#dsh-superagent', locale: 'dshSuperagent' })
-  expect(Object.keys(dictionaries)).toEqual(['dshSuperagent'])
-  expect(main.options).toMatchObject({ key: 'dsh-superagent', locale: 'dshSuperagent' })
-  expect(nav.options).toMatchObject({ id: 'dsh-superagent', order: 10, locale: 'dshSuperagent' })
-  expect(nav.options.label?.()).toBe('Superagent')
-})
-
-it('opens a listed Session through the workspace from the main panel', async () => {
+it('opens the main Session as a transcript page inside the panel, and copies its claude --resume command', async () => {
   serve()
-  const { ctx, main } = fixture(['master'])
-  const view = await render(main, { t })
-  await openMaster(view.container)
-  expect(ctx.uiWorkspace.openSession).toHaveBeenCalledExactlyOnceWith('master')
+  const copied: string[] = []
+  vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText: async (value: string) => { copied.push(value) } } })
+  const view = await render(<App t={translator(zh)} />)
+  await press(view.container, zh.openMaster)
+  expect(view.container.textContent).toContain(zh.sessionTitle)
+  expect([...view.container.querySelectorAll('.dt-pre')].map(item => item.textContent)).toEqual(['fix the bug', 'On it.\nBash({"command":"ls"})'])
+  await press(view.container, zh.sessionResume)
+  expect(copied).toEqual([`claude --resume ${SESSION}`])
+  expect(document.body.textContent).toContain(zh.sessionResumeCopied.replace('{command}', `claude --resume ${SESSION}`))
   view.dispose()
 })
 
-it('reports a Session missing from the catalog in the interface language', async () => {
-  serve()
-  const { ctx, main } = fixture([])
-  const view = await render(main, { t })
-  await openMaster(view.container)
-  expect(ctx.uiWorkspace.openSession).not.toHaveBeenCalled()
-  expect(document.body.textContent).toContain(zh.sessionNotListed)
-  view.dispose()
+it('has a Korean dictionary with the same keys and placeholders as the others, and picks the language from the page, the stored choice, or the browser', () => {
+  const placeholders = (text: string) => [...text.matchAll(/\{(\w+)\}/g)].map(match => match[1]).sort().join()
+  expect(Object.keys(ko)).toEqual(Object.keys(zh))
+  expect(Object.keys(ko).filter(key => !ko[key as keyof typeof ko] || placeholders(ko[key as keyof typeof ko]) !== placeholders(en[key as keyof typeof en])))
+    .toEqual([])
+  const stored = new Map<string, string>()
+  vi.stubGlobal('localStorage', { getItem: (key: string) => stored.get(key) ?? null, setItem: (key: string, value: string) => { stored.set(key, value) } })
+  expect(LANGS.map(lang => DICTIONARIES[lang].lang)).toEqual(['zh', 'en', 'ko'])
+  expect(detectLang('', 'ko-KR')).toBe('ko')
+  expect(detectLang('', 'fr-FR')).toBe('en')
+  // `?lang=` wins and is remembered; the browser language applies once nothing is stored.
+  expect(detectLang('?lang=zh', 'ko-KR')).toBe('zh')
+  expect(detectLang('', 'ko-KR')).toBe('zh')
+  expect(translator(ko)('sessionResumeCopied', { command: 'x' })).toBe('복사했습니다: x')
 })
 
 it('polls one request at a time, keeps the data while new dependencies load, and polls less while hidden', async () => {
@@ -120,7 +108,7 @@ it('polls one request at a time, keeps the data while new dependencies load, and
   vi.useRealTimers()
 })
 
-it('tells a dsh-superagent that does not answer from a record it does not have, and words each failure by what failed', async () => {
+it('tells a claude-superagent that does not answer from a record it does not have, and words each failure by what failed', async () => {
   const messages = { offline: 'offline', notRunning: 'not running', serverError: (status: number) => `server ${status}`,
     requestFailed: (status: number) => `request ${status}`, setup: () => 'setup', user: ({ code }: { code: string }) => `user ${code}` }
   const call = caller(() => messages)
@@ -133,7 +121,7 @@ it('tells a dsh-superagent that does not answer from a record it does not have, 
   }
   expect(await failure(async () => { throw new TypeError('Failed to fetch') })).toEqual({ message: 'offline', status: 0, missing: false,
     unreachable: true })
-  // DSH's web server answers an empty 404 while dsh-superagent's routes are unregistered.
+  // the earlier host's web server answers an empty 404 while claude-superagent's routes are unregistered.
   expect(await failure(async () => new Response(null, { status: 404 }))).toEqual({ message: 'not running', status: 404, missing: false,
     unreachable: true })
   expect(await failure(async () => new Response(null, { status: 502 }))).toEqual({ message: 'server 502', status: 502, missing: false,

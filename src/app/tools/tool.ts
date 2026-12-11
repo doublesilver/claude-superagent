@@ -1,16 +1,30 @@
 /** Shared tool primitives and schemas for the main and executor Sessions. */
 import { z } from 'zod'
+import type { HostTool, SessionKey } from '../../backend/types.ts'
 import { IM_WORDS, wordCount } from '../../infra/text.ts'
 import { resourceGrammar } from '../resources.ts'
 
-export interface Tool<S extends z.ZodType = z.ZodType> {
+/** A host tool before erasure: `execute` receives the arguments as `schema` parsed them. */
+export interface ToolDefinition<S extends z.ZodObject> {
   name: string
   description: string
   schema: S
-  execute: (args: z.infer<S>, signal: AbortSignal) => Promise<unknown>
+  execute: (args: z.infer<S>, signal: AbortSignal, caller: SessionKey) => Promise<unknown>
 }
-export type RegisterTool = <S extends z.ZodType>(name: string, description: string, schema: S, execute: Tool<S>['execute']) => void
-export const tool = <S extends z.ZodType>(definition: Tool<S>): Tool => definition as unknown as Tool
+/**
+ * Builds a `HostTool`. The MCP layer validates against the schema's raw shape only, which drops `.strict()` and
+ * refinements, so the tool parses again with the whole schema before it runs.
+ */
+export const tool = <S extends z.ZodObject>(definition: ToolDefinition<S>): HostTool => ({
+  name: definition.name,
+  description: definition.description,
+  schema: definition.schema as unknown as HostTool['schema'],
+  execute: async (args, signal, caller) => {
+    const parsed = definition.schema.safeParse(args ?? {})
+    if (!parsed.success) throw new Error(z.prettifyError(parsed.error))
+    return definition.execute(parsed.data, signal, caller)
+  },
+})
 
 /** Human-facing acknowledgement text, constrained to `IM_WORDS` regardless of which channel it is posted to. */
 export const AcknowledgementSchema = z.string().trim().min(1)
@@ -20,7 +34,7 @@ export const AcknowledgementSchema = z.string().trim().min(1)
  * Executor Session (which may read only its own ticket and messages that reached it).
  */
 export function readTool(description: string, executor: boolean,
-  read: (resource: string, offset: number, limit: number | undefined, signal: AbortSignal) => Promise<unknown>): Tool {
+  read: (resource: string, offset: number, limit: number | undefined, signal: AbortSignal) => Promise<unknown>): HostTool {
   return tool({
     name: 'orchestrator_read',
     description,

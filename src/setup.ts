@@ -3,9 +3,12 @@ import { fill } from './infra/text.ts'
 
 export type SetupPlace = 'deployment' | 'github' | 'feishu'
 export const SETUP_PROBLEMS = {
-  foreignFile: ['deployment', '{file} was not written by dsh-superagent; move it, or choose another state directory.'],
-  gitTooOld: ['deployment', 'git does not read the github.com credential configuration dsh-superagent writes; dsh-superagent needs git 2.32 or later.'],
+  foreignFile: ['deployment', '{file} was not written by claude-superagent; move it, or choose another state directory.'],
+  gitTooOld: ['deployment', 'git does not read the github.com credential configuration claude-superagent writes; claude-superagent needs git 2.32 or later.'],
   environmentFailed: ['deployment', 'Preparing the agent environment failed.'],
+  claudeMissing: ['deployment', 'Claude Code ({command}) does not run.'],
+  claudeTooOld: ['deployment', 'Claude Code is {version}; claude-superagent needs {minimum} or later.'],
+  claudeSignedOut: ['deployment', 'Claude Code is not on its subscription login; run claude and /login as this user, then check again.'],
   repositoryUnset: ['github', 'The GitHub Source names no repository.'],
   agentCliUnset: ['github', 'The agent GitHub CLI is not set.'],
   agentCliMissing: ['github', 'The agent GitHub CLI was not found.'],

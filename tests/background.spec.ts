@@ -1,77 +1,97 @@
-/** A worker's background work in DSH: waiting for its shell jobs and subagents, and stopping them. */
-import type { Context } from '@deepseek-ai/cordis'
-import type { Agent } from '@deepseek-ai/dsh-agent'
+/** A worker's background work on Claude: waiting for its tasks, and stopping them. */
 import { expect, it, vi } from 'vitest'
-import { stopSubagents, untilQuiet } from '../src/executor/background.ts'
-import { jobRegistry } from './fixtures/host.ts'
+import { FakeBackend } from '../src/backend/fake.ts'
+import { WORKER_PROFILE } from '../src/backend/profiles.ts'
+import type { SessionHandle } from '../src/backend/types.ts'
+import { runningTasks, stopBackground, stopTasks, untilQuiet } from '../src/executor/background.ts'
 
-/** A context with DSH's job registry and subagents, and an idle worker agent with one live subagent, `child-1`. */
-function setup(waitForChildren: (agent: Agent) => Promise<boolean>, drainChildren: () => Promise<void> = async () => {}) {
-  const jobs = jobRegistry()
-  const agent = { id: 'worker-t1', status: 'idle', whenIdle: async () => {}, inbox: { nextTurn: [], nextStep: [] }, cancel: vi.fn() } as unknown as
-    Agent & { status: string; cancel: ReturnType<typeof vi.fn> }
-  const subagents = { waitForChildren: vi.fn(waitForChildren), listChildren: async () => [{ id: 'child-1' }], drainChildren: vi.fn(drainChildren) }
-  const services: Record<string, unknown> = { jobs: jobs.service, subagents }
-  const ctx = { get: (name: string) => services[name], agents: { get: () => agent } } as unknown as Context
-  return { ctx, agent, jobs, subagents }
+const KEY = 'worker-t1'
+/** A backend with an open worker session whose first turn started tasks `job` (a shell job) and `agent` (a subagent) and ended. */
+async function setup(tasks: { id: string; kind?: string }[] = [{ id: 'job', kind: 'local_bash' }]) {
+  const backend = new FakeBackend()
+  const handle = await backend.open({ key: KEY, role: 'worker', cwd: '/tmp', title: KEY, model: 'sonnet', systemPrompt: { mode: 'append', text: '', revision: 1 },
+    skillsDir: '/tmp', env: {}, profile: WORKER_PROFILE }, [], new AbortController().signal)
+  backend.script(KEY, [{ text: 'started', tasks: tasks.map(task => ({ ...task, afterTurn: true, description: `run ${task.id}\nmore` })) }])
+  await handle.send({ uuid: 'u1', text: 'go', delivery: 'queue' })
+  await handle.whenIdle()
+  return { backend, handle }
 }
+const flush = () => new Promise(resolve => setTimeout(resolve, 0))
 
-it('is not quiet when an end during the subagent check woke the worker, whose own idle looks again', async () => {
-  const { ctx, agent, jobs } = setup(async () => {
-    // The job settles meanwhile, and its end wakes the worker.
-    jobs.end(id); (agent as { status: string }).status = 'running'
-    return false
-  })
-  const id = jobs.run('worker-t1')
-  expect(await untilQuiet(ctx, agent, new AbortController().signal)).toBe(false)
+it('is quiet once the last task ends with the worker idle', async () => {
+  const { backend, handle } = await setup()
+  const quiet = untilQuiet(backend, handle, new AbortController().signal)
+  await flush()
+  backend.finishTask(KEY, 'job')
+  expect(await quiet).toBe(true)
 })
 
-it('stops waiting for subagents that never settle once the host stops', async () => {
-  let joining!: () => void
-  const joined = new Promise<void>(resolve => { joining = resolve })
-  const { ctx, agent } = setup(() => { joining(); return new Promise(() => {}) })
+it('is not quiet when the worker runs again, whose own idle looks afresh', async () => {
+  const { backend, handle } = await setup()
+  const quiet = untilQuiet(backend, handle, new AbortController().signal)
+  backend.script(KEY, [{ text: 'woken' }])
+  await handle.send({ uuid: 'u2', text: 'again', delivery: 'queue' })
+  expect(await quiet).toBe(false)
+})
+
+it('stops waiting once the host stops', async () => {
+  const { backend, handle } = await setup()
   const stop = new AbortController()
-  const quiet = untilQuiet(ctx, agent, stop.signal)
-  // The host stops while the wait for its subagents runs.
-  await joined
+  const quiet = untilQuiet(backend, handle, stop.signal)
   stop.abort()
   expect(await quiet).toBe(false)
 })
 
-it('looks at the jobs only when one ends, not at each output of a noisy one', async () => {
-  const { ctx, agent, jobs } = setup(async () => false)
-  const id = jobs.run('worker-t1')
-  const stop = new AbortController()
-  const quiet = untilQuiet(ctx, agent, stop.signal)
-  await new Promise(resolve => setTimeout(resolve, 0))
-  const looked = jobs.service.list.mock.calls.length
-  for (let line = 0; line < 100; line++) jobs.output(id)
-  expect(jobs.service.list.mock.calls.length).toBe(looked)
-  jobs.end(id)
+it('looks only when a task ends, not when one starts or at other events', async () => {
+  const { backend, handle } = await setup()
+  const spy = vi.spyOn(handle, 'runningTasks')
+  const quiet = untilQuiet(backend, handle, new AbortController().signal)
+  const looked = spy.mock.calls.length
+  backend.emit({ type: 'assistant-text', key: KEY, text: 'noise' })
+  backend.emit({ type: 'task', key: KEY, taskId: 'x', status: 'started' })
+  expect(spy.mock.calls.length).toBe(looked)
+  backend.finishTask(KEY, 'job')
   expect(await quiet).toBe(true)
 })
 
-it('joins a worker\'s subagents once for the looks that wait on them, as DSH cannot cancel the join', async () => {
-  const { ctx, agent, subagents } = setup(() => new Promise(() => {}))
-  for (let look = 0; look < 3; look++) {
-    const stop = new AbortController()
-    const quiet = untilQuiet(ctx, agent, stop.signal)
-    stop.abort()
-    expect(await quiet).toBe(false)
-  }
-  expect(subagents.waitForChildren).toHaveBeenCalledTimes(1)
+it('names tasks by id and the first line of their description, and leaves out the excepted ones', async () => {
+  const { handle } = await setup([{ id: 'a', kind: 'local_bash' }, { id: 'b', kind: 'local_agent' }])
+  expect(runningTasks(handle).map(task => task.name)).toEqual(['a (run a)', 'b (run b)'])
+  expect(runningTasks(handle, new Set(['a'])).map(task => task.id)).toEqual(['b'])
 })
 
-it('gives up a release of subagents that does not end within 10 seconds, and cancels the turn their ends woke', async () => {
-  const { ctx, agent } = setup(async () => false, () => new Promise(() => {}))
+it('stops each task by itself where the backend can, keeping the session', async () => {
+  const { handle } = await setup([{ id: 'a' }, { id: 'b' }])
+  await stopBackground(handle)
+  expect(handle.runningTasks()).toEqual([])
+  expect(handle.status()).toBe('idle')
+})
+
+it('closes the session when the backend cannot stop one task, which ends them all', async () => {
+  const { handle } = await setup([{ id: 'a' }, { id: 'b' }])
+  vi.spyOn(handle, 'stopTask').mockResolvedValue(false)
+  expect(await stopTasks(handle, runningTasks(handle), true)).toBe('closed')
+  expect(handle.status()).toBe('closed')
+})
+
+it('keeps the session when told not to close, as at a handoff', async () => {
+  const { handle } = await setup([{ id: 'a' }])
+  vi.spyOn(handle, 'stopTask').mockResolvedValue(false)
+  expect(await stopTasks(handle, runningTasks(handle), false)).toBe('kept')
+  expect(handle.status()).toBe('idle')
+})
+
+it('gives up a close that does not end within 10 seconds', async () => {
+  const { handle } = await setup([{ id: 'a' }])
+  vi.spyOn(handle, 'stopTask').mockResolvedValue(false)
+  vi.spyOn(handle as SessionHandle, 'close').mockReturnValue(new Promise(() => {}))
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
   try {
     let stopped = false
-    const stopping = stopSubagents(ctx, agent).then(() => { stopped = true })
+    const stopping = stopBackground(handle).then(() => { stopped = true })
     await vi.advanceTimersByTimeAsync(9_999)
     expect(stopped).toBe(false)
     await vi.advanceTimersByTimeAsync(1)
     await stopping
   } finally { vi.useRealTimers() }
-  expect(agent.cancel).toHaveBeenCalledWith({ kind: 'user' }, { keepInbox: false })
 })

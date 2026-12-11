@@ -2,12 +2,13 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { TICKET_STATES } from '../src/app/cards.ts'
 import { builtInBase, builtInParts, defaultPrompts } from '../src/app/prompts.ts'
+import { toJsonSchema } from '../src/backend/host-tools.ts'
 import { UserError } from '../src/core/index.ts'
 import { KV } from '../src/kv.ts'
 import { RESOURCES } from '../src/app/resources.ts'
 import { CliError, Commands } from '../src/infra/commands.ts'
 import { IM_WORDS, NOTE_WORDS } from '../src/infra/text.ts'
-import { CHAT, feishu, startRuntime, type Host } from './fixtures/host.ts'
+import { CHAT, feishu, startRuntime, type Host } from './fixtures/runtime.ts'
 
 let h: Host
 beforeEach(async () => { h = await startRuntime() })
@@ -42,13 +43,12 @@ it('reads the lists, a ticket, a decision, the settings, the prompts and the mod
   }
   expect(JSON.parse((await read('settings/policy') as { text: string }).text).value.sources.feishu.allowed).toEqual([{ id: 'ou_alice', name: 'Alice' }])
   await expect(read('settings/source:retired')).rejects.toThrow('Unknown settings block')
-  const skills = { built_in: ['dsh-superagent-feishu', 'dsh-superagent-github'], team: [] }
+  const skills = { built_in: ['superagent-feishu', 'superagent-github'], team: [] }
   expect(await read('prompts')).toMatchObject({ revision: 0, read: 'prompts/0', skills, items: [expect.objectContaining({ revision: 0 })], next_offset: null })
-  const models = [{ id: 'm1', name: 'One' }, { id: 'm2', name: 'Two' }]
-  const catalog = { default: { provider: 'p', model: 'm1' }, groups: [{ id: 'p', name: 'Provider', models }], failures: [] }
-  Object.assign(h.controller, { modelCatalog: vi.fn(async () => catalog) })
-  expect(await read('models')).toMatchObject({ providers: [{ id: 'p', count: 2, read: 'models/p' }], roles: expect.any(Object) })
-  expect(await read('models/p', { limit: 1 })).toEqual({ items: [models[0]], next_offset: 1 })
+  vi.spyOn(h.backend, 'models').mockResolvedValue([{ id: 'm1', label: 'One' }, { id: 'm2', label: 'Two' }])
+  expect(await read('models')).toMatchObject({ default: { provider: 'anthropic', model: 'opus' },
+    providers: [{ id: 'anthropic', count: 2, read: 'models/anthropic' }], roles: expect.any(Object) })
+  expect(await read('models/anthropic', { limit: 1 })).toEqual({ items: [expect.objectContaining({ id: 'm1', name: 'One' })], next_offset: 1 })
   await expect(read('ticket')).rejects.toThrow('Unknown context resource')
   // A list page holds at most 50 items, the prompt history too.
   const config = h.runtime.prompts.current().config
@@ -87,7 +87,7 @@ it('saves with the prompt save tool an override without its base, refuses a part
   await h.runTool(h.runtime.masterId, 'orchestrator_prompts_save', { config: read, baseRevision: revision + 1 })
   expect(h.runtime.prompts.current().config.overrides).toEqual({ 'runtime/dispatch': dispatch })
   // The tool describes the overrides once, in its schema.
-  const tool = h.tools.get(h.runtime.masterId)!.get('orchestrator_prompts_save') as unknown as { description: string }
+  const tool = h.tools.get(h.runtime.masterId)!.get('orchestrator_prompts_save')!
   expect(tool.description).not.toContain('overrides')
 })
 
@@ -97,9 +97,9 @@ it('keeps the main Session\'s resources from an Executor Session, which lists on
     await expect(h.runTool(sessionId, 'orchestrator_read', { resource })).rejects.toThrow('belongs to the main Session')
   }
   expect(await h.runTool(sessionId, 'orchestrator_read', { resource: `ticket/${ticket.id}` })).toMatchObject({ ticket_id: ticket.id })
-  type Registered = { description: string; parameters: { properties: { resource: { description: string } } } }
-  const registered = h.tools.get(sessionId)!.get('orchestrator_read') as unknown as Registered
-  const offered = registered.description + registered.parameters.properties.resource.description
+  type Registered = { properties: { resource: { description: string } } }
+  const registered = h.tools.get(sessionId)!.get('orchestrator_read')!
+  const offered = registered.description + (toJsonSchema(registered) as Registered).properties.resource.description
   for (const { name, executor } of RESOURCES) expect(offered.includes(`${name}:`), name).toBe(!!executor)
   expect(offered).not.toMatch(/preview/i)
 })
@@ -209,8 +209,8 @@ it('decides a candidate\'s batch with its card\'s trigger: a second accept keeps
 })
 
 it('states each routing field\'s limit in its description, which the schema leaves to the item\'s check', () => {
-  type Schema = { parameters: { properties: { decisions: { items: { properties: Record<string, { description?: string }> } } } } }
-  const fields = (h.tools.get(h.runtime.masterId)!.get('orchestrator_route') as unknown as Schema).parameters.properties.decisions.items.properties
+  type Schema = { properties: { decisions: { items: { properties: Record<string, { description?: string }> } } } }
+  const fields = (toJsonSchema(h.tools.get(h.runtime.masterId)!.get('orchestrator_route')!) as unknown as Schema).properties.decisions.items.properties
   const limits: Record<string, string[]> = { title: ['200 characters'], worktree_name: ['kebab-case', '32 characters'],
     acknowledgement: [`${IM_WORDS} words`], note: [`${NOTE_WORDS} words`, 'Never add implementation instructions'], reason: ['500 characters'] }
   for (const [field, phrases] of Object.entries(limits)) for (const phrase of phrases) expect(fields[field]!.description, field).toContain(phrase)
@@ -290,17 +290,6 @@ it('previews a prompt configuration without saving it, and saves one only agains
   expect(await save({ config, baseRevision: 0 })).toMatchObject({ revision: 1 })
 })
 
-it('releases the tools it registered for a Session once its agent is disposed, and leaves the other Sessions\' tools', async () => {
-  const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
-  const worker = `worker-${ticket.id}`
-  expect(h.tools.get(worker)!.size).toBeGreaterThan(0)
-  h.ctx.emit('agent/disposed', { agent: h.agents.get(worker) } as never)
-  expect([h.tools.get(worker)!.size, h.tools.get(h.runtime.masterId)!.size > 0]).toEqual([0, true])
-  // Releasing again, as at shutdown, finds nothing left of it.
-  h.ctx.emit('agent/disposed', { agent: h.agents.get(worker) } as never)
-  expect(h.tools.get(worker)!.size).toBe(0)
-})
-
 it('reads a thread by the key cards show: its label, tickets, latest decisions and triggers, newest first, also for its own worker', async () => {
   const { ticket, trigger, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
   const key = `feishu:${CHAT}:om_1`
@@ -345,10 +334,13 @@ it('reads a ticket with the ids it is tied to, its reports by assignment, and it
   expect(await read(`ticket/${ticket.id}/input/text:long`)).toMatchObject({ text: page.text })
   expect(await read(`ticket/${ticket.id}/inputs`, { offset: 20 })).toMatchObject({ items: expect.objectContaining({ length: 4 }), next_offset: null })
   expect(await read(details.assignments.items[0]!.report.read)).toMatchObject({ text: report(7).summary.slice(0, 4000) })
-  vi.mocked(h.controller.inspect).mockResolvedValueOnce({ events: [{ type: 'assistant/message', data: { message: { role: 'assistant',
-    content: [{ type: 'text', text: `I fixed the margin. ${'Details. '.repeat(20)}` }] } } }] } as never)
-  const transcript = JSON.parse((await read(`ticket/${ticket.id}/transcript`) as { text: string }).text) as { preview: string; read: string }
-  expect(transcript).toMatchObject({ preview: expect.stringMatching(/^I fixed the margin\./), read: `ticket/${ticket.id}/message/0` })
+  h.backend.record(h.runtime.store.get(KV.sessions.claude(sessionId)) as string, { role: 'assistant', text: `I fixed the margin. ${'Details. '.repeat(20)}` })
+  // Newest first, one line each; the worker's earlier messages follow the one just recorded.
+  const lines = ((await read(`ticket/${ticket.id}/transcript`) as { text: string }).text).split('\n').map(line => JSON.parse(line) as { type: string; preview: string; read: string })
+  const transcript = lines[0]!
+  expect(lines.length).toBeGreaterThan(1)
+  expect(transcript).toMatchObject({ type: 'assistant/message', preview: expect.stringMatching(/^I fixed the margin\./), read: expect.stringMatching(new RegExp(`^ticket/${ticket.id}/message/\\d+$`)) })
+  expect(await read(transcript.read)).toMatchObject({ text: expect.stringContaining('I fixed the margin.') })
   expect(transcript.preview.length).toBeLessThanOrEqual(80)
 })
 
@@ -367,8 +359,7 @@ it('reads a trigger once with the message it replies to and the messages around 
 })
 
 const relaysOf = (kind: string) => h.relays(h.runtime.masterId).filter(item => item.kind === kind)
-const notices = () => h.agents.get(h.runtime.masterId)!.inject.mock.calls
-  .map(([message]) => JSON.parse(message.content.map(block => block.type === 'text' ? block.text : '').join('')) as Record<string, unknown>)
+const notices = () => h.injected(h.runtime.masterId).map(notice => JSON.parse(notice.text) as Record<string, unknown>)
 
 it('shows a candidate with its thread\'s tickets open first, the tickets it reached, those its text names, and a short next step', async () => {
   const first = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))

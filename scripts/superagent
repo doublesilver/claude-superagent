@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""Manage the claude-superagent launchd service (label `kr.ingstory.claude-superagent`) of the current user.
+
+`status`, `start`, and `restart` exit 0 while the service runs normally; 1 when it is stopped, unreachable, or reporting a
+runtime error, which `restart` may fix; 2 when it runs while a component such as a Source reports an error; and 3 when it
+runs and waits for setup. A restart fixes neither 2 nor 3: they need a person.
+"""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+import urllib.request
+
+LABEL = 'kr.ingstory.claude-superagent'
+PART_ERROR = 2
+SETUP_WAITS = 3
+
+
+def home():
+    return Path(os.environ.get('HOME') or Path.home())
+
+
+def domain():
+    return f'gui/{os.getuid()}'
+
+
+def plist():
+    return home() / 'Library' / 'LaunchAgents' / f'{LABEL}.plist'
+
+
+def launchctl(*words):
+    """Run launchctl and return the completed process without raising on failure."""
+    return subprocess.run(['launchctl', *words], capture_output=True, text=True)
+
+
+def job_pid():
+    """Return `(loaded, pid)` for the job; `pid` is None while the job is loaded but not running."""
+    result = launchctl('print', f'{domain()}/{LABEL}')
+    if result.returncode != 0:
+        return False, None
+    match = re.search(r'^\s*pid = (\d+)\s*$', result.stdout, re.M)
+    return True, int(match.group(1)) if match else None
+
+
+def port_of(config):
+    """Read the port from the configuration file; a missing file means the default."""
+    try:
+        return int(json.loads(Path(config).read_text()).get('port', 4317))
+    except FileNotFoundError:
+        return 4317
+
+
+def fetch(url, path):
+    request = urllib.request.Request(url.rstrip('/') + '/orchestrator/api/' + path, headers={'x-orchestrator-request': '1'})
+    with urllib.request.urlopen(request, timeout=2) as response:
+        return json.load(response)
+
+
+def state(url):
+    """Fetch component health and the setup problem, or return None if the service does not answer."""
+    try:
+        health = fetch(url, 'health')
+        entries = {name: entry if isinstance(entry, dict) else {} for name, entry in health.items()}
+        try:  # A missing state route must not read as unreachable.
+            setup = (fetch(url, 'state').get('setup') or {}).get('problem')
+        except (OSError, ValueError, AttributeError):
+            setup = None
+        return {'health': {name: entry.get('state') for name, entry in entries.items()},
+                'errors': {name: str(entry.get('detail', '')) for name, entry in entries.items() if entry.get('state') == 'error'},
+                'setup': setup}
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def runtime_up(current):
+    """Return whether the runtime is ready or paused; a component still starting does not hold this up."""
+    return current is not None and current['health'].get('runtime') in ('ready', 'paused')
+
+
+def outcome(pid, current):
+    """Compute the exit code from the job's process id and the health answer."""
+    if pid is None or not runtime_up(current):
+        return 1
+    if current['setup']:
+        return SETUP_WAITS
+    if any(name != 'runtime' for name in current['errors']):
+        return PART_ERROR
+    return 0
+
+
+def report(current):
+    for name, detail in sorted((current or {}).get('errors', {}).items()):
+        print(f'error {name}: {detail}')
+    if current and current['setup']:
+        print('setup: ' + json.dumps(current['setup'], ensure_ascii=False))
+
+
+def status(args):
+    loaded, pid = job_pid()
+    current = state(args.url) if pid is not None else None
+    print(json.dumps({'loaded': loaded, 'pid': pid, 'url': args.url, 'health': current and current['health'],
+                      'errors': current and current['errors'], 'setup': current and current['setup']},
+                     ensure_ascii=False, indent=2))
+    return outcome(pid, current)
+
+
+def wait_ready(args):
+    """Wait for the runtime to answer, then return the exit code; a setup wait or a part error ends the wait early."""
+    deadline = time.monotonic() + args.start_timeout
+    while True:
+        _, pid = job_pid()
+        current = state(args.url) if pid is not None else None
+        code = outcome(pid, current)
+        if code != 1 or time.monotonic() >= deadline:
+            report(current)
+            if code == 1:
+                print(f'{LABEL} did not become ready; inspect `scripts/superagent logs`.', file=sys.stderr)
+            return code
+        time.sleep(0.5)
+
+
+def start(args):
+    loaded, _ = job_pid()
+    if not loaded:
+        if not plist().exists():
+            raise RuntimeError(f'{plist()} not found; copy examples/launchd/{LABEL}.plist there and edit its paths.')
+        result = launchctl('bootstrap', domain(), str(plist()))
+        if result.returncode != 0:
+            raise RuntimeError('launchctl bootstrap failed: ' + result.stderr.strip())
+    else:
+        launchctl('kickstart', f'{domain()}/{LABEL}')
+    return wait_ready(args)
+
+
+def stop(args):
+    loaded, _ = job_pid()
+    if not loaded:
+        print(f'{LABEL} is not loaded.')
+        return 0
+    result = launchctl('bootout', f'{domain()}/{LABEL}')
+    if result.returncode != 0:
+        raise RuntimeError('launchctl bootout failed: ' + result.stderr.strip())
+    print(f'{LABEL} stopped.')
+    return 0
+
+
+def restart(args):
+    loaded, _ = job_pid()
+    if not loaded:
+        return start(args)
+    result = launchctl('kickstart', '-k', f'{domain()}/{LABEL}')
+    if result.returncode != 0:
+        raise RuntimeError('launchctl kickstart failed: ' + result.stderr.strip())
+    return wait_ready(args)
+
+
+def logs(args):
+    directory = home() / 'Library' / 'Logs' / 'claude-superagent'
+    files = sorted(str(path) for path in directory.glob('*.log'))
+    if not files:
+        raise RuntimeError(f'No logs in {directory}.')
+    command = ['tail', '-n', str(args.lines)] + (['-f'] if args.follow else []) + files
+    return subprocess.call(command)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('command', choices=['start', 'stop', 'restart', 'status', 'logs'])
+    parser.add_argument('--config', default=os.environ.get('SUPERAGENT_CONFIG') or str(home() / '.config' / 'claude-superagent' / 'config.json'))
+    parser.add_argument('--url', default=os.environ.get('SUPERAGENT_URL'))
+    parser.add_argument('--start-timeout', type=float, default=60)
+    parser.add_argument('--lines', type=int, default=100)
+    parser.add_argument('--follow', '-f', action='store_true')
+    args = parser.parse_args()
+    args.url = args.url or f'http://127.0.0.1:{port_of(args.config)}'
+    return {'start': start, 'stop': stop, 'restart': restart, 'status': status, 'logs': logs}[args.command](args)
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except (RuntimeError, ValueError, OSError) as error:
+        print(f'superagent: {error}', file=sys.stderr)
+        sys.exit(1)

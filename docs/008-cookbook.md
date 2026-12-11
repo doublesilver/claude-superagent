@@ -1,10 +1,10 @@
 # 008 Cookbook
 
-This cookbook shows how to extend dsh-superagent. It uses the terms in [001 Domain model](001-domain.md) and [002 Authorization](002-authorization.md), and the components in [007 Architecture](007-architecture.md).
+This cookbook shows how to extend claude-superagent. It uses the terms in [001 Domain model](001-domain.md) and [002 Authorization](002-authorization.md), and the components in [007 Architecture](007-architecture.md).
 
 ## Add a Source
 
-This recipe implements a Source kind called `webhook`. It reads an imaginary message queue through an invented CLI, `hookq`, and converts messages to Triggers. All other interfaces are part of dsh-superagent.
+This recipe implements a Source kind called `webhook`. It reads an imaginary message queue through an invented CLI, `hookq`, and converts messages to Triggers. All other interfaces are part of claude-superagent.
 
 The implementation has four responsibilities: translate events, define receiving and authorization rules, provide replies and context, and maintain a polling loop. The numbered steps build those pieces in order.
 
@@ -14,7 +14,7 @@ The example assumes this CLI contract:
 - `hookq reply --conversation <id> --to <message id> --key <key> --text <text>` replies under a message, once per key. For a conversation that was deleted it fails with `{"error": {"code": 410, "message": "…"}}` on standard error.
 - `hookq thread --conversation <id> --root <message id> --json`, with `--after <cursor>` for a later page, prints a page of a thread, oldest first: `{"items": […], "next": "<cursor>"}`, without `next` on the last page.
 
-Put the kind and its plugin entry in `src/sources/webhook.ts`, following `src/sources/github.ts`. If the Source grows, split translation, Channel and polling code into separate modules as the Feishu Source does.
+Put the kind and its `register` function in `src/sources/webhook.ts`, following `src/sources/github.ts`. If the Source grows, split translation, Channel and polling code into separate modules as the Feishu Source does.
 
 ### 1. Map the events onto the domain
 
@@ -33,13 +33,12 @@ Choose stable mappings before writing code. Trigger ids, Thread ids and Channel 
 The module imports what the steps below use:
 
 ```ts
-import type { Context } from '@deepseek-ai/cordis'
 import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
 import { key, threadKey, type OutboundMessage, type Trigger } from '../core/index.ts'
 import { CliError } from '../infra/commands.ts'
 import { KV } from '../kv.ts'
-import { health, sourceContext, type SourceContext } from './host.ts'
+import { health, sourceContext, type SourceContext, type SourceHost } from './host.ts'
 import type { SourceKind } from './kind.ts'
 ```
 
@@ -174,7 +173,7 @@ export async function sendWebhook(host: Pick<SourceContext, 'commands'>, message
 }
 ```
 
-- **Idempotent sends.** Outbox calls `SourceRegistry.send`, which invokes `channel.send`. Messages wait while the Source plugin is unloaded. A send may fail after the remote service received it, so retries must not duplicate messages. Use `message.id` as an idempotency key: `hookq` supports `--key`; GitHub stores a hidden comment marker; Feishu accepts an idempotency key.
+- **Idempotent sends.** Outbox calls `SourceRegistry.send`, which invokes `channel.send`. Messages wait while the kind is not registered. A send may fail after the remote service received it, so retries must not duplicate messages. Use `message.id` as an idempotency key: `hookq` supports `--key`; GitHub stores a hidden comment marker; Feishu accepts an idempotency key.
 - **Permanent versus retryable failure.** Return `sent` on success and `gone` only when delivery is permanently impossible, such as the example's 410. A gone message is retained as dropped and never queued again; it appears in `GET sources` and on the Source page. Throw for other failures so Outbox retries after 5 seconds, doubling to 300 seconds. `CliError.code` is the code reported by the CLI output.
 - **Allowed destinations.** `allowed(address, config)` checks only the saved address and current configuration. Put every required fact in the address; for example, Feishu records whether the chat is direct. A destination no longer listened to is dropped, while a disabled Source leaves messages waiting. Without `allowed`, all addresses are permitted while the Source is enabled.
 - **Links.** `link(address, links)` returns the URL and label the panel displays through `SourceRegistry.link`.
@@ -237,42 +236,38 @@ If messages reply to earlier messages, add `repliesTo(trigger)`. It returns the 
 
 ```ts
   environment: {
-    variables: [{ key: 'DSH_SUPERAGENT_WEBHOOK_CONVERSATION', description: {
+    variables: [{ key: 'SUPERAGENT_WEBHOOK_CONVERSATION', description: {
       zh: '接下工单的 webhook 对话；工单不是从这个来源来的时为空',
       en: 'The webhook conversation that started the ticket; empty when the ticket did not start on this Source' } }],
     values: ({ trigger }) => ({
-      DSH_SUPERAGENT_WEBHOOK_CONVERSATION: trigger?.source === 'webhook' ? String(trigger.meta.conversation ?? '') : '' }),
+      SUPERAGENT_WEBHOOK_CONVERSATION: trigger?.source === 'webhook' ? String(trigger.meta.conversation ?? '') : '' }),
   },
 ```
 
 Execution settings show declared `variables` beside the prepare command even when the Source is disabled. While enabled, `values` supplies Ticket-specific values using deployment, configuration and the originating Trigger.
 
-The prepare command reads environment variables; the worker reads their values in its instructions. Use the `DSH_SUPERAGENT_<KIND>_…` prefix, return an empty value for Tickets from another Source, and never include credentials.
+The prepare command reads environment variables; the worker reads their values in its instructions. Use the `SUPERAGENT_<KIND>_…` prefix, return an empty value for Tickets from another Source, and never include credentials.
 
-### 9. The plugin entry and its loop
+### 9. The register function and its loop
 
 ```ts
-export const name = 'dsh-superagent-webhook'
-export const inject = ['orchestrator']
-export function apply(ctx: Context): void {
-  ctx.effect(() => ctx.orchestrator.sources.register(webhookKind), 'webhook: source kind')
-  ctx.effect(() => {
-    const source = sourceContext(ctx.orchestrator, webhookKind)
-    const controller = new AbortController()
-    // DSH ends its process on an unhandled rejection, so a failure that escapes the loop becomes the Source's health.
-    const running = watch(source, controller.signal)
-      .catch((error: unknown) => { source.report('webhook', { state: 'error', detail: String(error) }) })
-    return async () => { controller.abort(); await running }
-  })
+export function register(host: SourceHost): () => Promise<void> {
+  const unregister = host.sources.register(webhookKind)
+  const source = sourceContext(host, webhookKind)
+  const controller = new AbortController()
+  // An unhandled rejection ends the Node process, so a failure that escapes the loop becomes the Source's health.
+  const running = watch(source, controller.signal)
+    .catch((error: unknown) => { source.report('webhook', { state: 'error', detail: String(error) }) })
+  return async () => { controller.abort(); await running; unregister() }
 }
 ```
 
-The plugin injects `orchestrator`. Its first effect registers the kind and unregisters it on disposal. The second runs the polling loop with a `SourceContext`. Disposal aborts the loop and awaits completion, including during application stop or restart.
+`register` takes the `SourceHost`, which the Runtime implements. It registers the kind, runs the polling loop with a `SourceContext`, and returns a function that stops the loop and unregisters the kind. The caller awaits that function when the application stops or restarts, so the loop ends first.
 
 ```ts
 async function watch(ctx: SourceContext, signal: AbortSignal): Promise<void> {
   await ctx.ready
-  // Setup restarts dsh-superagent once it resolves the accounts; until then the Source reads nothing.
+  // Setup restarts claude-superagent once it resolves the accounts; until then the Source reads nothing.
   if (!ctx.configured()) { ctx.report('webhook', health('paused', 'setupPending')); return }
   let failures = 0
   while (!signal.aborted) {
@@ -331,24 +326,15 @@ This example does not send Source-originated notices. A Source that needs them c
 
 It also does not bind Threads to Ticket completion. Use `ctx.tickets.bindThread` and `threadClosed` only when a Source's Thread lifecycle determines whether work is done, as GitHub pull requests do. The Engine still decides when the Ticket ends.
 
-### 10. Register the plugin
+### 10. Register the Source
 
-Build the module as its own entry in `tsdown.config.ts`:
+Call `register` where the process starts the other Sources, in `boot` of `src/main.ts`:
 
 ```ts
-entry: { index: 'src/index.ts', 'github-watch': 'src/sources/github.ts', 'feishu-watch': 'src/sources/feishu.ts',
-  'webhook-watch': 'src/sources/webhook.ts' },
+const stopSources = [registerGithub(runtime), registerWebhook(runtime), ...current.sources.feishu.enabled ? [registerFeishu(runtime)] : []]
 ```
 
-Then export the built file in `package.json` by adding `"./webhook-watch": "./lib/webhook-watch.js"` to `exports`, and add the plugin to the `insert` list of the bundle's `cordis.patch.yml`, disabled, as Feishu is:
-
-```yaml
-    - id: dsh-superagent-webhook
-      name: dsh-superagent/webhook-watch
-      disabled: true
-```
-
-Enable the plugin in a profile's `cordis.patch.yml` with `id: dsh-superagent-webhook` and `disabled: false`. Build and restart. The new Source appears in Sources settings and under **Eval → On each Source**.
+Import `register as registerWebhook` from `./sources/webhook.ts`, and export it from `src/index.ts` beside `registerGithub` and `registerFeishu`. A Source that should stay off until the operator opts in can be gated by a key under `sources` in the machine configuration, as Feishu is by `sources.feishu.enabled`; otherwise its own switch in Sources settings is enough. Build and restart. The new Source appears in Sources settings and under **Eval → On each Source**.
 
 Add its module and spec to the module and test tables in [007 Architecture](007-architecture.md). `tests/docs.spec.ts` checks that both indexes are complete.
 
@@ -407,7 +393,7 @@ it('takes in what the queue holds after the cursor, once, and moves the cursor a
 - a round cut short, which keeps its cursor;
 - `send`: `sent`, `gone` for a 410 only, and a throw for any other failure, with the CLI's error built by `commandError`;
 - the Thread context: the messages of a page and the cursor of the next, as `tests/registry.spec.ts` reads a kind's Threads through `SourceRegistry.threadContext`;
-- the plugin: `apply` registers the kind and reports `setupPending` while setup waits, its disposers unregister the kind, and a failure that escapes the loop becomes the Source's health instead of an unhandled rejection;
+- `register`: it registers the kind and reports `setupPending` while setup waits, the function it returns unregisters the kind, and a failure that escapes the loop becomes the Source's health instead of an unhandled rejection;
 - the Source's part of the Policy and its admission rows, as `tests/registry.spec.ts` and `tests/policy.spec.ts` check the Feishu Source's.
 
 ### Checklist
@@ -420,6 +406,6 @@ it('takes in what the queue holds after the cursor, once, and moves the cursor a
 6. Give assessments its Thread context, if it can read a Thread.
 7. Give it a part of the Policy with `allowed` and the admission rows.
 8. Register its execution environment variables.
-9. Write the plugin entry and a loop that waits for setup, follows the switch, moves cursors after `receive`, keeps errors per item, reports health and stops on abort; name the cursors in `KV`.
-10. Add the build entry, the export and the `cordis.patch.yml` insert, and list the module and its spec in the tables of 007.
+9. Write `register` and a loop that waits for setup, follows the switch, moves cursors after `receive`, keeps errors per item, reports health and stops on abort; name the cursors in `KV`.
+10. Call `register` from `src/main.ts`, export it from `src/index.ts`, and list the module and its spec in the tables of 007.
 11. Test it as `tests/sources.spec.ts` tests the other Sources.

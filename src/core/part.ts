@@ -15,6 +15,8 @@ export interface EngineOptions {
   prepareTicket?: (ticket: Ticket, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>) => Ticket
   now?: () => string
   emit?: (event: DomainEvent) => void
+  /** Whether the subscription's usage limit holds all Claude work; Eval deadlines stand still meanwhile, as during a pause. */
+  held?: () => boolean
 }
 
 /**

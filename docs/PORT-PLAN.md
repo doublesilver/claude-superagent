@@ -431,3 +431,13 @@ W0 항목:
 | 미결 4 이름 | 제품명 `claude-superagent`, 환경변수 접두 `SUPERAGENT_*` (W4 N) |
 | 미결 5·6·8 | 권장안대로 (ko 로케일 추가, 인수 토글, worktree 자동정리 옵션 기본 끔) |
 | 미결 7 Feishu | 단위 테스트로만 닫음 |
+
+## W0 실측 정정 (2026-12-10, `docs/evidence/w0-claude-flags.md`)
+
+1. CLI 도 개별 작업 중지가 된다 — stdin `control_request {subtype:"stop_task"}`. 30분 만료 시 프로세스 전체 종료 대신 이것을 쓴다(서브에이전트 보존).
+2. `interrupt()` = stdin 제어 요청 `interrupt`. SIGINT 는 프로세스를 끝내므로 `close()` 에만 쓴다.
+3. 오류 표 추가: 중단된 턴의 `error_during_execution`(is_error) 은 transient 가 아니다(재시도 금지). `shouldQuery:false` 가 내는 빈 `result`(num_turns 0) 는 턴 경계에서 뺀다. `init` 은 턴마다 다시 온다.
+4. 읽기 격리는 sandbox `denyRead` + 권한 `Read(...)` deny + `allowUnsandboxedCommands:false` 를 **모두** 켜야 한다(하나만으로는 샌다). 전용 macOS 사용자 결정과 겹쳐 쓴다.
+5. CLI 격리 수용 조건: `--strict-mcp-config --setting-sources ""` 에서 MCP=[sa], 비내장(builtin 아닌) 플러그인 0, 사용자 훅·전역 CLAUDE.md 미로드. 내장 플러그인·스킬은 남는 것이 정상.
+6. 구독 한도: 매 턴 `rate_limit_event{status,resetsAt,utilization}` 가 온다. `status:"rejected"` 를 budget hold 신호로 쓴다(rejected 실물 모양은 미재현).
+7. 미시험: `--add-dir` 스킬 로드, 내장 스킬 노출 억제, auto-memory 끄기, 워커 cwd 프로젝트 CLAUDE.md, HTTP MCP 기동 지연 → E 패키지에서 실측.

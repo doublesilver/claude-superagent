@@ -22,35 +22,65 @@ An `idle` Ticket has finished its turn without an outstanding question. A Trigge
 
 ## The Executor
 
-Each Ticket gets an Executor Session named `worker-<ticket id>` and a directory named after the Ticket's short name. Directories are created under the configured execution root, which defaults to `<stateDir>/work`.
+Each Ticket gets an Executor Session, a Claude Code session named `worker-<ticket id>`, and a directory named after the Ticket's short name. Directories are created under the configured execution root, which defaults to `<stateDir>/work`.
 
-Executor Sessions run commands without approval as the operator's OS user. Their `dsh-superagent-worker` preset contains the tools needed for work and moves foreground shell commands to background jobs after 5 seconds. This lets a worker receive new messages at the next step instead of waiting for a long command to finish.
+The machine configuration's `backend` chooses how Sessions run. Both backends use the same profiles and report the same events to the Executor.
 
-The main Session uses `dsh-superagent-router`, with the same 5-second shell and job-wait limits and a smaller tool set for routing. Sessions retain the preset selected at creation. Worker subagents use DeepSeek Harness's `standard` preset.
+| Backend | How a Session runs | Credential |
+| --- | --- | --- |
+| `cli` (default) | One `claude -p` child process per Session, streaming JSON in and out. Host tools reach it over a loopback HTTP MCP server | The operator's Claude Code login. The host removes `ANTHROPIC_API_KEY`, `GH_TOKEN` and `GITHUB_TOKEN` from the child's environment, and closes a Session whose CLI reports an API key as its credential |
+| `sdk` | A `query()` of the Claude Agent SDK inside the host process. Host tools are an in-process MCP server | An API key, billed per token |
+
+Executor Sessions run commands without approval prompts, as the OS user that runs the host: permission mode `dontAsk` with an explicit allow list. A worker's tools are `Bash`, `Read`, `Write`, `Edit`, `Glob`, `Grep`, `WebSearch`, `Skill`, `TodoWrite` and `Agent`, plus the host tools, which the model sees as `mcp__sa__orchestrator_*`. The main Session has only `Bash`, `Read` and `Skill` plus its own host tools, so it cannot edit files. A Session keeps its profile for its life.
+
+Foreground shell commands are capped at 5 seconds for both roles. The profile sets `BASH_DEFAULT_TIMEOUT_MS=5000`, which covers a command without a timeout, and a PreToolUse hook rewrites a `Bash` call's `timeout` to 5000 when the model sets a larger one. Claude Code moves a command that reaches its timeout to a background task instead of killing it. This lets a worker receive new messages at its next step instead of waiting for a long command to finish.
+
+The main Session cannot run background tasks, so a command that reaches the cap is stopped. Its hook also refuses `sleep` and any foreground timeout over 30 seconds.
+
+Worker subagents are started with the worker's `Agent` tool. Whether they inherit the worker's tool limits and the 5-second cap is not verified in this port.
 
 ### Background work and worker slots
 
-When a turn ends with shell jobs or subagents still running, the Ticket keeps its worker slot and stays working. It is not reported as waiting, and the main Session receives no waiting report. A completed job or subagent wakes the Executor with its result in the same slot. Once a turn ends with no background work, the Executor reports waiting normally.
+When a turn ends with background tasks still running, shell commands or subagents, which Claude Code reports as tasks, the Ticket keeps its worker slot and stays working. It is not reported as waiting, and the main Session receives no waiting report. A task that finishes sends a task notification, and the notification wakes the Executor with its result in the same slot. Once a turn ends with no background tasks, the Executor reports waiting normally.
 
-After each turn, background work has at most 30 minutes to finish. At that limit, shell jobs are killed and the Ticket is reported waiting. The report includes the Executor's last words and which jobs were killed or subagents remain active. Subagents are allowed to continue. The Executor reads killed-job results on its next turn.
+After each turn, background tasks have at most 30 minutes to finish; the host keeps this timer, not Claude Code. At that limit the host stops the remaining shell commands one by one, with a `stop_task` control request on the CLI backend and `Query.stopTask` on the SDK backend, lets subagents continue, and reports the Ticket waiting. The report includes the Executor's last words, which shell commands were stopped and which subagents are still active, and the Executor reads this at its next turn. Only when a backend cannot stop one task does the host close the Session instead, which ends all its tasks, and says so in the report; the next delivery resumes the Session.
 
 A handoff to a person frees the slot immediately and leaves the Report in effect. This applies after a `ready` Report or a question, unless another Input arrived since, and after any `blocked` or `failed` Report.
 
-At handoff, subagents stop. Shell jobs, such as a server offered for review, may continue until the Assignment ends. They hold no slot and are exempt from the 30-minute limit, including after later turns. Their completion does not wake the Executor; it reads the results on its next turn.
+At handoff, subagents are stopped, unless a person started the turn directly in the Executor Session: its background work follows the same rules as any turn. Shell commands, such as a server offered for review, may continue until the Assignment ends. They hold no slot and are exempt from the host's 30-minute limit, including after later turns. Claude Code's own limit on background commands still applies to them. A finished command cannot be kept from waking the Executor, so the turn it starts runs without a slot, which can briefly exceed the concurrency limit, and ends in the same handoff.
 
-A person can also start a turn by writing directly in the Executor Session. Its background work follows the same rules.
+A person can also start a turn by writing directly in the Executor Session. Its background tasks follow the same rules.
 
-When an Assignment ends, its shell jobs are killed without waking the Session. Its subagents are released, and any completion turns they wake are dropped. The replacement Assignment and its waiting Inputs start after that shutdown finishes.
+When an Assignment ends, its tasks are stopped without waking the Session. The replacement Assignment and its waiting Inputs start after that stop finishes.
 
-Stopping or restarting the plugin inside the DeepSeek Harness process uses the same shutdown path. Inputs not yet taken into Session history are retained. Shutdown waits up to 10 seconds for each worker's background work; a process restart ends that work outright. An Assignment interrupted while busy restarts with a recovery note.
+Stopping or restarting the host uses the same shutdown path. It closes each worker's Session process, which ends its background tasks and its turn, and waits up to 10 seconds for them. A later start resumes the Session under its Claude session id. Inputs the Session had not yet consumed are retained and delivered again. An Assignment interrupted while busy restarts with a recovery note.
 
-Worker subagents, including nested ones, use DeepSeek Harness's `standard` preset with the worker's permissions. They retain only the worker's allowed work tools, and lose those tools when the Ticket ends. Under `standard`, a shell command moves to the background after 60 seconds. A subagent's jobs are killed when it ends.
+### Differences from the DeepSeek Harness version
+
+The port keeps the rules above and the Ticket's own state, but Claude Code does not offer every mechanism the original relied on:
+
+- **Prompt binding.** A Session's system prompt binds when its process starts, not on every model request. A saved prompt revision, or for the main Session a new Policy version, reaches an idle Session when its next delivery restarts it. A running turn keeps the revision it started with. A Session with running background tasks is not restarted. The next document covers prompt revisions.
+- **Subagents at the limit.** As in the original, the 30-minute limit stops only shell commands and subagents run on; a backend that cannot stop a single task makes the host close the whole Session instead.
+- **A person's own turns.** The host recognizes a turn a person started in the Executor Session by a consumed message it did not send itself; that record lives in memory and is lost on a host restart.
+- **Handed-off commands.** The original exempted them from every limit and never woke the Executor. Here Claude Code's own limit applies, and their end starts a turn.
+- **Subagent shell rules.** The original gave subagents a 60-second background rule of their own. Here Claude Code decides, and the 5-second cap is not verified for them.
+- **Tool output.** The original pruned old tool results at 8192 characters. Claude Code's own output limits apply instead.
+- **Isolation.** Blocked commands are still denied by name, so a program run by absolute path gets past them, as before. The boundary that holds is the dedicated macOS user, the sandbox, the write block and the deny rules described in the deployment guide.
+- **Taking over a Session.** What happens when a person and the host write to the same Claude session file at once is not verified, so the host never lets them overlap: see Taking over a Session below.
+
+### Idle processes
+
+A worker's `claude` process that is idle, with no running turn, no running background task and no task left to a person at a handoff, is closed after `idleTtlMs` (machine configuration, default 2 minutes, 0 keeps it). The next delivery starts it again with `--resume`, under the prompt revision then current, and the restart costs the time Claude Code needs to start and load its MCP server, which is not measured here. The count starts again at any activity of the Session. The main Session is not closed this way, because notices for it are dropped while it is not running. The SDK backend does not close idle sessions.
+
+### Taking over a Session
+
+A person who wants to work in a Ticket's Executor Session turns on **Take the Session over** on the Ticket page and runs the `claude --resume <session id>` command shown there. Turning it on stores a flag (key `takeover:<ticket id>`, kept across restarts) and closes the Session's process once its running turn ended; a turn is never cut, and the page shows the takeover as pending until the process is gone. Background tasks end with the process. While the flag is on, no process of the Session is started, and launches and Input deliveries wait: Inputs stay on the Ticket as undelivered, as while processing is paused, and a transient-failure retry waits. Turning it off queues the held launch or deliveries, and the next delivery resumes the Session, which then holds what the person did in it. A person who works in the Session without the switch is not stopped, but the host may then start its own process in it.
 
 ### Preparing a Ticket directory
 
 Before the first Assignment, if the Ticket directory does not exist, the prepare command runs once with `sh` in the execution root. It has ten minutes to finish. Without a prepare command, the worker starts in an empty directory.
 
-A failed command fails the Ticket and records its output. A retry or a person's message on one of the Ticket's Threads tries preparation again. A typical command uses `git worktree` to create a checkout. A pull request belongs to the Ticket when its branch's last path segment matches the Ticket's short name.
+A failed command fails the Ticket and records its output. A retry or a person's message on one of the Ticket's Threads tries preparation again. A typical command makes the Ticket its own `git clone --shared` of a local clone; a linked `git worktree` would let the worker write the shared `.git` that later Tickets start from (`docs/006-deployment.md`). A pull request belongs to the Ticket when its branch's last path segment matches the Ticket's short name.
 
 ### Concurrency
 
@@ -66,18 +96,18 @@ The prepare command and Executor instructions receive the same execution variabl
 
 | Variable | Registered by | Value |
 | --- | --- | --- |
-| `DSH_SUPERAGENT_DIR`, `DSH_SUPERAGENT_NAME`, `DSH_SUPERAGENT_TICKET` | Executor | The Ticket's directory, short name and id |
-| `DSH_SUPERAGENT_BLOCKED_COMMANDS` | Executor | Commands the Executor may not run |
-| `DSH_SUPERAGENT_GITHUB_REPOSITORY` | GitHub | The repository the Source watches, `owner/name` |
-| `DSH_SUPERAGENT_GITHUB_ACCOUNT`, `DSH_SUPERAGENT_GITHUB_COMMIT_EMAIL` | GitHub | The agent account and its commit email |
-| `DSH_SUPERAGENT_GITHUB_NUMBER`, `DSH_SUPERAGENT_GITHUB_PR_HEAD` | GitHub | The Issue or pull request that started the Ticket, and its head ref when it is a pull request |
-| `DSH_SUPERAGENT_FEISHU_BOT`, `DSH_SUPERAGENT_FEISHU_CHAT` | Feishu | The bot, and the chat that started the Ticket |
+| `SUPERAGENT_DIR`, `SUPERAGENT_NAME`, `SUPERAGENT_TICKET` | Executor | The Ticket's directory, short name and id |
+| `SUPERAGENT_BLOCKED_COMMANDS` | Executor | Commands the Executor may not run |
+| `SUPERAGENT_GITHUB_REPOSITORY` | GitHub | The repository the Source watches, `owner/name` |
+| `SUPERAGENT_GITHUB_ACCOUNT`, `SUPERAGENT_GITHUB_COMMIT_EMAIL` | GitHub | The agent account and its commit email |
+| `SUPERAGENT_GITHUB_NUMBER`, `SUPERAGENT_GITHUB_PR_HEAD` | GitHub | The Issue or pull request that started the Ticket, and its head ref when it is a pull request |
+| `SUPERAGENT_FEISHU_BOT`, `SUPERAGENT_FEISHU_CHAT` | Feishu | The bot, and the chat that started the Ticket |
 
 Ticket-specific values come from its directory and originating Trigger. Other values come from the current deployment settings. Only the panel can change execution environment settings; text sent to the main Session cannot change the configured shell command.
 
 Workers reach GitHub through the agent account's `gh` and Feishu through the bot's `lark-cli`. Blocked commands fail when invoked by name.
 
-These wrappers and directories establish defaults, not a security boundary. A worker can still execute a program by absolute path.
+These wrappers and directories establish defaults, not a security boundary. A worker can still execute a program by absolute path. The deployment guide describes the isolation that does hold: a worker writes only in its own Ticket directory, cannot read secrets, the database or other Tickets' directories, and reaches only the allowed hosts.
 
 ## Merging
 
@@ -109,7 +139,7 @@ Chat Channels receive one final notice about the pull-request outcome. GitHub al
 
 The Executor decides human follow-ups on its Ticket's own Threads. It handles in-scope requests and hands back requests beyond its scope or for another Ticket. Once no Executor owns the message, it becomes a candidate for the main Session. The main Session may otherwise act on the follow-up only to stop work at the person's request.
 
-An Input counts as read after the Session takes it into a step and subsequently reports or ends a turn. When a Ticket ends, unread messages that were not acknowledged, answered or handed back return to Eval, as described in [002 Authorization](002-authorization.md). Read messages left without action, such as thanks, do not.
+An Input counts as read after the Session reports it consumed in a turn and subsequently reports or ends a turn. When a Ticket ends, unread messages that were not acknowledged, answered or handed back return to Eval, as described in [002 Authorization](002-authorization.md). Read messages left without action, such as thanks, do not.
 
 Threads followed only for context still deliver messages, but do not give the Ticket ownership of human follow-ups or resume ended Tickets. Those messages can be assessed independently.
 
@@ -121,7 +151,11 @@ Sources poll subscribed Threads while a live Ticket subscribes, and for two week
 
 When an Executor Session reports `blocked` or `failed`, or fails to start or errors, which records `failed`, the Ticket takes no automatic Input.
 
-A passing failure of the model provider or the network, an HTTP 408, 429 or 5xx or a refused, reset or timed-out connection, is tried again first, three times with a growing backoff: a launch runs again, and a worker whose turn failed is told to go on; a failed prepare command is not tried again.
+A passing failure of the model provider or the network, an HTTP 408, 429 or 5xx or a refused, reset or timed-out connection, is tried again first, three times with a growing backoff: a launch runs again, and a worker whose turn failed is told to go on; a failed prepare command is not tried again. Claude Code's own retries of the model API come first and show on the `models` health entry. Repeated `rate_limit` results, or a usage-limit signal, are a budget hold and do not fail the Ticket. Any other failure that is not passing, such as an authentication error or a turn that hit its turn or budget limit, fails it. A turn that ends `error_during_execution`, which is what an interrupted turn ends with, is not passing when the host interrupted, stopped or closed it, unless it carries a 408, 429 or 5xx status or a passing model error. One the host did not ask for, with no status and no model error, is passing and tried again within the same limit.
+
+A budget hold stops all Claude work until the limit resets: launches, Input deliveries, relays to the main Session and candidate deliveries wait, and the workers it stopped are told to go on after. A restart during the hold keeps it.
+
+A process can end after it was handed a message and before a turn took it, such as an Input just delivered. The message is not in the conversation the Session resumes, so it is sent again, also when the process ended outside a turn; for a turn the end cut, before the word to go on. When the process keeps ending before it takes what it was sent, three times in a row, the Ticket fails.
 
 Once failed, CI and bot messages are recorded on it, but they are not delivered and do not wake the Session.
 
@@ -140,19 +174,19 @@ Once a person's message reached a blocked or failed Ticket, the Executor has the
 
 A retry ends the current Assignment and starts a new one in the same Executor Session, directory, branch and pull request.
 
-The Executor model applies only when a Session is created; an existing Session keeps its model.
+The Executor model and effort apply when a Session's process starts; a running process keeps its own.
 ### Restart
 
 Running Assignments end with "host restarted" and new ones start with a recovery note that tells the Executor to check its directory, git history and GitHub before repeating any outside action, oldest Ticket first.
 
 Assignments that are waiting, ready, blocked or failed stay as they are, unless an Input reached them after that Report, in which case they start again too.
 
-Sessions, directories, Subscriptions, pending messages and the stored work below survive a restart, and so does the record of which messages each Executor Session took into its history, which a step does once it claimed them and before its model call: a message taken by a turn the restart cut off counts as read once a Report or the end of a turn follows, while one a step claimed but a cancel or error cut off before the history counts as unread.
+Sessions, directories, Subscriptions, pending messages and the stored work below survive a restart. A Session survives as a Claude session whose id derives from its name, so the next start resumes it. The Store also keeps which messages each Session reported consumed: a message consumed by a turn the restart cut off counts as read once a Report or the end of a turn follows, while one the Session had not consumed counts as unread.
 
-A retry or a restart gives the new Assignment again the messages delivered to the Assignment it replaces that its Executor Session did not take, which a cancel or a cut-off step may have dropped; a copy still waiting in the Session, kept by a restart or persisted across a crash, is taken out before the new Assignment's first message, so the new delivery is the only copy.
+A retry or a restart gives the new Assignment again the messages delivered to the Assignment it replaces that its Session did not consume. Each message carries an id derived from its request, so the Session takes a request once.
 ### Stored work
 
-What dsh-superagent does after a decision, such as relaying a candidate, a follow-up or a report to the main Session, launching an Assignment or delivering an Input, is stored first and done afterwards.
+What claude-superagent does after a decision, such as relaying a candidate, a follow-up or a report to the main Session, launching an Assignment or delivering an Input, is stored first and done afterwards.
 
 A relay or a delivery that fails, such as when its Session cannot be reached, is retried after 2 seconds, then after a delay that doubles up to a minute; a launch that fails fails its Ticket, unless the failure was a passing one, as above.
 
@@ -197,7 +231,7 @@ Sources keep recording Triggers, and a running Executor turn is not interrupted.
 
 A person's message to an ended Ticket waits: the first pass after the pause resumes the Ticket, if its Mandate holds under the Policy then.
 
-An Eval in progress does not expire during a pause; its deadline moves later by the pause's length.
+An Eval in progress does not expire during a pause, nor during a usage limit hold; its deadline moves later by their length.
 ### Invalid configuration
 
 A stored Source configuration that its kind rejects disables that Source instance.

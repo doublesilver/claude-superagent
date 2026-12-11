@@ -1,7 +1,7 @@
 /** Runtime health reporting: per-component error states and recovery on subsequent success. */
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Commands } from '../src/infra/commands.ts'
-import { feishu, startRuntime, type Host } from './fixtures/host.ts'
+import { feishu, startRuntime, type Host } from './fixtures/runtime.ts'
 
 let h: Host
 beforeEach(async () => { h = await startRuntime() })
@@ -16,8 +16,7 @@ async function at(ms: number) {
 async function failThrice() { await at(2000); await at(6000) }
 
 it('reports a relay in error once it failed three times, clears it once the relay reached the main Session, and leaves the runtime ready', async () => {
-  const steer = h.agents.get(h.runtime.masterId)!.steer
-  for (let count = 0; count < 3; count++) steer.mockImplementationOnce(() => { throw new Error('session busy') })
+  h.failSends(h.runtime.masterId, 'steer', new Error('session busy'), 3)
   h.runtime.sessions.relay('r1', JSON.stringify({ kind: 'note' }))
   await h.runtime.idle()
   expect(h.runtime.health.relay).toMatchObject({ state: 'ready', detail: expect.stringContaining('1 waiting') })
@@ -28,10 +27,10 @@ it('reports a relay in error once it failed three times, clears it once the rela
 })
 
 it('keeps a failing relay\'s error while replies recover, and a failing reply\'s error while relays recover', async () => {
-  const master = h.agents.get(h.runtime.masterId)!
+  const master = h.runtime.masterId
   const lark = vi.mocked(Commands.prototype.lark)
   const reply = (id: string) => { h.runtime.outbox.send({ id, channel: feishu('9', 'x').channel!, text: '已合并。', kind: 'notice' }) }
-  master.steer.mockImplementation(() => { throw new Error('master gone') })
+  h.failSends(master, 'steer', new Error('master gone'))
   h.runtime.sessions.relay('r2', JSON.stringify({ kind: 'note' }))
   lark.mockRejectedValue(new Error('internal error (2200)'))
   reply('stuck')
@@ -43,20 +42,19 @@ it('keeps a failing relay\'s error while replies recover, and a failing reply\'s
   expect(h.runtime.health).toMatchObject({ relay: { state: 'error' }, reply: { state: 'ready' } })
   lark.mockRejectedValue(new Error('internal error (2200)'))
   reply('stuck-2')
-  master.steer.mockImplementation(() => {})
+  h.failSends(master, 'steer')
   await h.runtime.idle(); await at(50_000); await at(70_000)
   expect(h.runtime.health).toMatchObject({ relay: { state: 'ready' }, reply: { state: 'error' }, runtime: { state: 'ready' } })
 })
 
 it('reports a notice the main Session did not receive three times, until one reaches it, and injects each notice once', async () => {
-  const inject = h.agents.get(h.runtime.masterId)!.inject
-  for (let count = 0; count < 3; count++) inject.mockImplementationOnce(() => { throw new Error('session busy') })
+  h.failSends(h.runtime.masterId, 'inject', new Error('session busy'), 3)
   await h.runtime.settings.pause(true, 'panel')
   await failThrice()
   expect(h.runtime.health.notice).toMatchObject({ state: 'error', detail: expect.stringContaining('session busy') })
-  inject.mockClear()
+  h.deliveries.mockClear()
   await h.runtime.settings.pause(false, 'panel')
   expect(h.runtime.health).toMatchObject({ notice: { state: 'ready' }, runtime: { state: 'ready' } })
   // The waiting pause notice was updated in place by the resume value and injected once.
-  expect(inject).toHaveBeenCalledOnce()
+  expect(h.injected(h.runtime.masterId)).toHaveLength(1)
 })

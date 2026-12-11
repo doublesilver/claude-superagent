@@ -4,7 +4,6 @@
  */
 import { afterEach, beforeEach, expect, vi } from 'vitest'
 import { z } from 'zod'
-import type { ConfigForm, ConfigFormSnapshot } from '@deepseek-ai/dsh-client-ui-settings/client'
 import type { Api, ApiResponse, RouteParams } from '../../src/app/api.ts'
 import { SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInPart, builtInParts, composePrompt, composeSkill, defaultPrompts,
   environmentSection, policySection, promptParts } from '../../src/app/prompts.ts'
@@ -80,7 +79,7 @@ const dayAgo = () => new Date(Date.now() - 86_400_000).toISOString()
 export const problemOf = (code: SetupCode, values: Record<string, string> = {}) => new SetupError(code, values).problem
 // The kinds' configurations differ, and the fake reads them only as the records the views carry.
 const KINDS = [feishuKind, githubKind] as unknown as SourceKind[]
-export const MACHINE = { stateDir: '/srv/dsh-superagent', promptMaxChars: 100000, admissionContextMaxPages: 10,
+export const MACHINE = { stateDir: '/srv/claude-superagent', promptMaxChars: 100000, admissionContextMaxPages: 10,
   admissionContextTimeoutMs: 15000 }
 
 type Settings = ReturnType<typeof SettingsSchema.parse>
@@ -104,7 +103,13 @@ export interface PanelServer {
   down: boolean
   /** Count of responses not yet consumed by the client. */
   pending: number
-  form?: ConfigForm<Record<string, unknown>> | undefined
+  /** What `GET deployment` answers; `writable: false` serves the limits read-only. */
+  deployment: { revision: number; writable: boolean; limits: Record<string, number> }
+  /** Bodies of the `PUT deployment` requests, and whether the next ones are accepted. */
+  deploymentSaves: { revision: number; limits: Record<string, number | null> }[]
+  acceptDeployment: boolean
+  /** Transcript entries by Session key. */
+  transcripts: Record<string, unknown[]>
   opened: string[]
   dropped: DroppedReply[]
   failing: Extract<Problem, { kind: 'outgoing' }>['outgoing'][]
@@ -169,11 +174,11 @@ const settingsView = (): ApiResponse<'GET settings'> => ({
     eval: { value: server.settings.eval, revision: server.revisions.eval ?? 0 },
     executor: { value: server.settings.executor, revision: server.revisions.executor ?? 0 } },
   sources: sourceSettings(),
-  environment: { root: '/srv/dsh-superagent/work', variables: [
-    { owner: 'executor', enabled: true, variables: [{ key: 'DSH_SUPERAGENT_DIR', description: { zh: '工单的执行目录',
+  environment: { root: '/srv/claude-superagent/work', variables: [
+    { owner: 'executor', enabled: true, variables: [{ key: 'SUPERAGENT_DIR', description: { zh: '工单的执行目录',
       en: 'The ticket directory' } },
-      { key: 'DSH_SUPERAGENT_NAME', description: { zh: '工单短名', en: 'Short name' } }] },
-    { owner: 'github', enabled: false, variables: [{ key: 'DSH_SUPERAGENT_GITHUB_REPOSITORY', description: { zh: '仓库',
+      { key: 'SUPERAGENT_NAME', description: { zh: '工单短名', en: 'Short name' } }] },
+    { owner: 'github', enabled: false, variables: [{ key: 'SUPERAGENT_GITHUB_REPOSITORY', description: { zh: '仓库',
       en: 'Repository' } }] }] },
 })
 const overviewView = (): ApiResponse<'GET overview'> => {
@@ -205,12 +210,12 @@ export const acceptDecision = (): NonNullable<TicketPageView['decision']> => ({ 
   reason: [{ code: 'explicitRouted' }], at: '2026-09-22T00:00:00Z', strength: 'explicit', ticketId: undefined,
   triggerIds: ['e1'], thread: 'feishu:oc_1:om_root', rules: [], preview: '@bot 修一下', ticketTitle: undefined })
 const ticketDetail = (): TicketPageView => ({
-  ...ticketSummary(), paused: false, decision: acceptDecision(), threads: [threadSummary()],
+  ...ticketSummary(), paused: false, takeover: { on: false, pending: false, resumeId: '8f1c2d3e-0000-4000-8000-000000000001' }, decision: acceptDecision(), threads: [threadSummary()],
   mandate: { strength: 'explicit', policyVersion: 'abcdef1234567890', basis: { via: 'addressed', sender: 'Alice', addressed: 'mention' },
     actor: actor('feishu', MEMBER), scope: '修复登录页回归' },
   basis: { facts: [{ name: 'sender', value: 'Alice' }, { name: 'addressed', value: 'mention' }], legacy: false },
-  environment: [{ key: 'DSH_SUPERAGENT_DIR', value: '/w/t1', description: { zh: '执行目录', en: 'Directory' }, owner: 'executor' },
-    { key: 'DSH_SUPERAGENT_GITHUB_NUMBER', value: '', description: { zh: '编号', en: 'Number' }, owner: 'github' }],
+  environment: [{ key: 'SUPERAGENT_DIR', value: '/w/t1', description: { zh: '执行目录', en: 'Directory' }, owner: 'executor' },
+    { key: 'SUPERAGENT_GITHUB_NUMBER', value: '', description: { zh: '编号', en: 'Number' }, owner: 'github' }],
   channels: [{ source: 'feishu', url: 'https://applink.feishu.cn/client/chat/open?openChatId=oc_1', label: { zh: '飞书消息',
     en: 'Feishu message' } },
     { source: 'github', url: 'https://github.com/acme/widgets/issues/42', label: { zh: 'GitHub #42', en: 'GitHub #42' } }],
@@ -247,6 +252,8 @@ function initial(): PanelServer {
     en: 'Feishu message' } }
   const defaults = { revision: 0, previousRevision: null, savedAt: '', source: 'defaults' }
   return {
+    deployment: { revision: 1, writable: true, limits: { promptMaxChars: 100000, admissionContextMaxPages: 10, admissionContextTimeoutMs: 15000 } },
+    deploymentSaves: [], acceptDeployment: true, transcripts: {},
     health: {}, down: false, pending: 0, opened: [], requests: [], misuse: [], queued: new Set(), dropped: [], failing: [],
     setup: { machine: MACHINE, problem: null, feishuProblem: null,
       accounts: { repository: 'acme/widgets', agent: 'agent-bot', feishu: { appId: 'cli_bot', brand: 'feishu', botId: 'ou_bot',
@@ -338,6 +345,12 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     server.tickets.open = []; server.person = server.person.filter(ticket => ticket.id !== params.id)
     return { stopped: true }
   } },
+  'POST tickets/:id/takeover': { body: true, answer: ({ params, body }) => {
+    const detail = server.ticketDetails[params.id]
+    if (!detail) return refuse(404, 'Ticket not found')
+    server.ticketDetails[params.id] = { ...detail, takeover: { ...detail.takeover, on: body.on, pending: false } }
+    return { on: body.on, pending: false }
+  } },
   'POST executor/pause': { body: true, answer: ({ body }) => {
     server.settings = { ...server.settings, paused: body.paused }
     server.revisions.pause = (server.revisions.pause ?? 0) + 1
@@ -366,6 +379,19 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     server.revisions[block] = (server.revisions[block] ?? 0) + 1
     return { restarting, revision: server.revisions[block] }
   } },
+  'GET sessions/:key/transcript': { answer: ({ params }) => ({ key: params.key, entries: server.transcripts[params.key] ?? [] }) },
+  'GET deployment': { answer: () => server.deployment },
+  'PUT deployment': { body: true, answer: ({ body }) => {
+    const save = body as { revision: number; limits: Record<string, number | null> }
+    server.deploymentSaves.push(save)
+    const { deployment } = server
+    if (!server.acceptDeployment || !deployment.writable || save.revision !== deployment.revision) return { saved: false, restarting: false }
+    const limits = { ...deployment.limits }
+    for (const [name, value] of Object.entries(save.limits)) { if (value === null) delete limits[name]; else limits[name] = value }
+    server.deployment = { ...deployment, limits, revision: deployment.revision + 1 }
+    return { saved: true, restarting: false }
+  } },
+  'GET health': { answer: () => server.health },
   'GET policy/history': { answer: () => server.history },
   'POST policy-sync/:id': { answer: ({ params }) => ({ policy: server.settings.policy.sources[params.id] }) },
   'POST setup/check': { answer: () => ({ restarting: true }) },
@@ -450,31 +476,4 @@ export function usePanelServer(cleanup: () => void) {
     try { expect(server.misuse).toEqual([]) }
     finally { cleanup(); vi.unstubAllGlobals() }
   })
-}
-
-type Ops = Parameters<ConfigForm<Record<string, unknown>>['mutate']>[0]
-/** Fake DSH host configuration form that records mutations and optionally applies them to its snapshot. */
-export function fakeForm(writable = true, accept = true) {
-  const listeners = new Set<() => void>()
-  let snapshot: ConfigFormSnapshot<Record<string, unknown>> = { status: 'ready', value: { ...MACHINE }, base: undefined, user: undefined,
-    revision: 1, writable,
-    mode: 'host' }
-  const notify = () => { for (const listener of listeners) listener() }
-  const mutations: { ops: Ops; revision: number | undefined }[] = []
-  const form: ConfigForm<Record<string, unknown>> = {
-    getSnapshot: () => snapshot,
-    subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener) } },
-    mutate: async (ops, revision) => {
-      mutations.push({ ops, revision })
-      if (!accept || revision !== snapshot.revision) return false
-      const value = { ...snapshot.value }
-      for (const op of ops) { if (op.op === 'set') value[op.path[0]!] = op.value; else delete value[op.path[0]!] }
-      snapshot = { ...snapshot, value, revision: snapshot.revision! + 1 }
-      notify()
-      return true
-    },
-    set: async () => false, unset: async () => false,
-  }
-  const publish = (patch: Partial<ConfigFormSnapshot<Record<string, unknown>>>) => { snapshot = { ...snapshot, ...patch }; notify() }
-  return { form, mutations, publish }
 }

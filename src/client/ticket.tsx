@@ -1,12 +1,13 @@
 /** Ticket detail page: stage and actions, Mandate details, undelivered/delivered Inputs, subscribed Threads, and Assignments. */
 import { useState, type ReactNode } from 'react'
+import { resumeCommand } from '../navigation.ts'
 import { ApiError, usePoll, type TicketPageView } from './api.ts'
-import { DisclosureRow, Dot, Icon, Tag, type IconName } from './controls.tsx'
+import { Button, DisclosureRow, Dot, Icon, Switch, Tag, type IconName } from './controls.tsx'
 import { decisionMark, reportDot, ticketMark } from './marks.ts'
 import { usePanel } from './provider.tsx'
 import { settingsRoute } from './route.ts'
 import { Earlier, ThreadLine, automatedRuns } from './rows.tsx'
-import { actorName, localized, readableMarkers, reasonLabel, valueLabel, when } from './text.ts'
+import { actorName, errorText, localized, readableMarkers, reasonLabel, valueLabel, when } from './text.ts'
 import { ActionLink, ConfirmButton, ExternalLink, Hint, KeyValues, LabelValue, LoadState, MarkdownLite, PageHead, Section, SessionButton,
   StageMark, When } from './widgets.tsx'
 
@@ -105,6 +106,20 @@ function MandateDetails({ ticket, actor }: { ticket: TicketPageView; actor: stri
   </Section>
 }
 
+/** The switch with which a person takes the ticket's Session over, and what holds meanwhile, with the command that continues the Session. */
+function Takeover({ ticket, after }: { ticket: TicketPageView; after: (request: Promise<unknown>) => Promise<void> }) {
+  const { t, call, notify } = usePanel()
+  const { on, pending, resumeId } = ticket.takeover
+  const command = resumeCommand(resumeId)
+  const copy = () => { navigator.clipboard.writeText(command).then(() => { notify(t('sessionResumeCopied', { command })) }, failure => { notify(errorText(failure)) }) }
+  return <Section title={t('takeoverTitle')} icon="message" action={<Switch checked={on} label={t('takeoverSwitch')}
+    onChange={next => { void after(call('POST tickets/:id/takeover', { id: ticket.id, body: { on: next } })) }} />}>
+    <Hint>{t(!on ? 'takeoverOff' : pending ? 'takeoverPending' : 'takeoverOn')}</Hint>
+    {on && <div className="dt-row-meta"><span className="dt-mono">{command}</span>
+      <Button variant="outline" size="sm" icon={<Icon name="copy" size={14} />} onClick={copy}>{t('sessionResume')}</Button></div>}
+  </Section>
+}
+
 export function TicketPage({ id }: { id: string }) {
   const { t, call } = usePanel()
   const { data, error, reload } = usePoll(() => call('GET tickets/:id', { id }), [id])
@@ -153,9 +168,10 @@ export function TicketPage({ id }: { id: string }) {
     {data.deliveryError && <p className="dt-banner dt-danger dt-mono">
       <span className="dt-banner-label">{t('deliveryFailedPrefix')}</span>{data.deliveryError}
     </p>}
+    {data.sessionId && <Takeover ticket={data} after={after} />}
     <MandateDetails ticket={data} actor={actor} />
     {undelivered.length > 0 && <Section title={t('undeliveredInputs')} count={undelivered.length}>
-      <Hint>{data.deliveryError ? t('inputRetryHint') : data.paused ? t('inputPausedHint') : t('inputWaitingHint')}</Hint>
+      <Hint>{data.deliveryError ? t('inputRetryHint') : data.takeover.on ? t('inputTakeoverHint') : data.paused ? t('inputPausedHint') : t('inputWaitingHint')}</Hint>
       <InputList inputs={undelivered} />
     </Section>}
     {data.threads.length > 0 && <Section title={t('subscribedThreads')} count={data.threads.length}>

@@ -1,0 +1,17 @@
+{
+  "stateDir": "/Users/superagent/Library/Application Support/claude-superagent",
+  "port": 4317,
+  "backend": "cli",
+  "claudePath": "claude",
+  "idleTtlMs": 120000,
+  "models": { "orchestrator": "opus", "worker": "sonnet" },
+  "limits": { "promptMaxChars": 100000, "admissionContextMaxPages": 10, "admissionContextTimeoutMs": 15000 },
+  "sources": { "feishu": { "enabled": false } },
+  "attribution": false,
+  "isolation": {
+    "extraDenyPaths": [],
+    "agentSecretPaths": ["/Users/superagent/.config/gh-agent", "/Users/superagent/.lark-cli-superagent"],
+    "allowedDomains": ["github.com", "api.github.com", "codeload.github.com", "*.githubusercontent.com", "objects.githubusercontent.com", "registry.npmjs.org",
+      "registry.yarnpkg.com", "pypi.org", "files.pythonhosted.org", "open.feishu.cn", "accounts.feishu.cn", "open.larksuite.com", "accounts.larksuite.com"]
+  }
+}

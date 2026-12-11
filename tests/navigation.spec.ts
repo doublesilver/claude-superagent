@@ -1,53 +1,33 @@
 // @vitest-environment jsdom
-import { expect, it, vi } from 'vitest'
-import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
-import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import { openKnownSession } from '../src/navigation.ts'
-import { initialLocation, parseRoute, remember, setupPage } from '../src/client/route.ts'
-const id = 'orchestrator-test' as SessionId
-function fixture(ready = false) {
-  const pending = Promise.withResolvers<void>()
-  const state = { phase: ready ? 'ready' : 'pending', byId: ready ? { [id]: {} } : {} as Record<string, object> }
-  const refresh = vi.fn(async () => { await pending.promise })
-  // Navigation reads only catalog readiness and membership, not summary fields.
-  const sessions = { list: { getSnapshot: () => state }, refresh } as unknown as Pick<ISessions, 'list' | 'refresh'>
-  return { sessions, pending, state, refresh }
-}
-it('waits for initial catalog hydration before opening the linked master', async () => {
-  const { sessions, pending, state } = fixture(); const open = vi.fn()
-  const navigation = openKnownSession(sessions, id, open, new AbortController().signal)
-  expect(open).not.toHaveBeenCalled()
-  state.phase = 'ready'; state.byId[id] = {}; pending.resolve()
-  await expect(navigation).resolves.toBe(true)
-  expect(open).toHaveBeenCalledExactlyOnceWith(id)
+import { expect, it } from 'vitest'
+import { resumeCommand, resumeUuid, sessionRoute } from '../src/navigation.ts'
+import { initialLocation, parseRoute, remember, routeLabel, setupPage } from '../src/client/route.ts'
+import { zh } from '../src/client/locales.ts'
+import { translator } from '../src/client/i18n.ts'
+
+const UUID = '6f0c1c1e-2f64-4a0e-9d3b-0c5a8f5d7e11'
+it('routes a Session to its transcript page, which a tab remembers and labels', () => {
+  expect(sessionRoute('master')).toEqual({ page: 'session', id: 'master' })
+  expect(parseRoute({ page: 'session', id: 'master', query: { x: '1' } })).toEqual({ page: 'session', id: 'master' })
+  expect(parseRoute({ page: 'session' })).toBeUndefined()
+  expect(routeLabel(translator(zh), sessionRoute('master'))).toBe(zh.sessionTitle)
 })
-it('opens known Sessions without another network refresh', async () => {
-  const { sessions, refresh } = fixture(true); const open = vi.fn()
-  await expect(openKnownSession(sessions, id, open, new AbortController().signal)).resolves.toBe(true)
-  expect(open).toHaveBeenCalledExactlyOnceWith(id); expect(refresh).not.toHaveBeenCalled()
-})
-it('reports unavailable targets without calling the throwing Session selector', async () => {
-  const { sessions, pending, state } = fixture(); const open = vi.fn()
-  const navigation = openKnownSession(sessions, id, open, new AbortController().signal)
-  state.phase = 'ready'; pending.resolve()
-  await expect(navigation).rejects.toMatchObject({ code: 'not-listed' })
-  expect(open).not.toHaveBeenCalled()
-})
-it('does not navigate after the panel unmounts or a newer request supersedes it', async () => {
-  const { sessions, pending, state } = fixture(); const open = vi.fn(); const controller = new AbortController()
-  const navigation = openKnownSession(sessions, id, open, controller.signal)
-  controller.abort(); state.phase = 'ready'; state.byId[id] = {}; pending.resolve()
-  await expect(navigation).resolves.toBe(false); expect(open).not.toHaveBeenCalled()
+it('resumes the uuid the transcript entries carry, else the key when it is a uuid, and nothing otherwise', () => {
+  expect(resumeUuid('master', [{ type: 'summary' }, { session_id: UUID }])).toBe(UUID)
+  expect(resumeUuid('master', [{ session_id: 'not-a-uuid' }])).toBeUndefined()
+  expect(resumeUuid(UUID, [])).toBe(UUID)
+  expect(resumeUuid('master', [null, 5])).toBeUndefined()
+  expect(resumeCommand(UUID)).toBe(`claude --resume ${UUID}`)
 })
 it('reopens the page this tab showed last, and the overview for a route that no longer exists', () => {
   remember({ route: { page: 'eval', query: { filter: 'stop' } }, stack: [{ page: 'overview' }] })
   expect(initialLocation()).toEqual({ route: { page: 'eval', query: { filter: 'stop' } }, stack: [{ page: 'overview' }] })
   // The Eval tab was previously named Policy; a route saved under the old name falls back to overview.
-  sessionStorage.setItem('dsh-superagent/route', JSON.stringify({ route: { page: 'policy' }, stack: [] }))
+  sessionStorage.setItem('claude-superagent/route', JSON.stringify({ route: { page: 'policy' }, stack: [] }))
   expect(initialLocation()).toEqual({ route: { page: 'overview' }, stack: [] })
-  sessionStorage.setItem('dsh-superagent/route', JSON.stringify({ route: { page: 'trigger', id: 'github:1' }, stack: [{ page: 'policy' }, { page: 'trigger' }] }))
+  sessionStorage.setItem('claude-superagent/route', JSON.stringify({ route: { page: 'trigger', id: 'github:1' }, stack: [{ page: 'policy' }, { page: 'trigger' }] }))
   expect(initialLocation().stack).toEqual([{ page: 'trigger' }])
-  sessionStorage.setItem('dsh-superagent/route', '{')
+  sessionStorage.setItem('claude-superagent/route', '{')
   expect(initialLocation().route).toEqual({ page: 'overview' })
 })
 it('reads each page a tab remembered with the parameters it takes, and leaves out what it does not know', () => {

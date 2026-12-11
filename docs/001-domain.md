@@ -1,6 +1,6 @@
 # 001 Domain model
 
-This document names the concepts of dsh-superagent and the rules each one keeps. The code, the tools the agents call, the panel and the other documents use these terms and no others. Following [000 Philosophy](000-philosophy.md), the model holds only concepts the work needs, and a business need becomes an attribute of one of them.
+This document names the concepts of claude-superagent and the rules each one keeps. The code, the tools the agents call, the panel and the other documents use these terms and no others. Following [000 Philosophy](000-philosophy.md), the model holds only concepts the work needs, and a business need becomes an attribute of one of them.
 
 ## Flow
 
@@ -53,7 +53,7 @@ Aggregates: a Source holds its read position. A Thread holds its Subscriptions, 
 | An "append to Ticket" Decision | Appending is Subscription fan-out and needs no Eval |
 | Admission checks on Subscriptions | A Subscription covers the whole Thread; the Mandate separates authorization from context |
 | Correlation that routes | Subscriptions route; Correlation only adds context |
-| Ticket state that follows the DSH Session | A Ticket can be handed off, resumed, or run by several Executors, so it defines its own state |
+| Ticket state that follows the Claude session | A Ticket can be handed off, resumed, or run by several Executors, so it defines its own state |
 | An Executor declaring that a person asked it to stop | Only Eval decides the strength of an end |
 | Cancelling running Tickets on a Policy change | A cancelled change leaves half-finished work; the change is recorded and delivered instead |
 | Locking all of an Executor Session's tools when it fails or blocks | It would refuse a person working directly in the Session, and the report after recovery; pausing automatic input is enough |
@@ -67,7 +67,7 @@ The concepts above and their rules are reusable. The Source implementations, the
 | --- | --- |
 | Source | Feishu: live events, history recovery, polling of subscribed topics. GitHub: notifications, subscribed Issues and pull requests, CI changes, pull requests merged or closed, and, where switched on, every new Issue, pull request and comment in the repository and the default branch's CI |
 | Policy | Assessment rules, and each Source's allowed list, its sync, its bot list and its admission table |
-| Executor | A DSH Executor Session and a directory per Ticket, in an execution environment whose variables the Executor and the Sources register |
+| Executor | A Claude Code session and a directory per Ticket, in an execution environment whose variables the Executor and the Sources register |
 | Channel | Feishu topic replies, GitHub comments and review thread replies |
 
 ## Glossary
@@ -76,10 +76,10 @@ A reference list of the terms this and the later documents use, with their Chine
 
 | Term | 中文 | Meaning |
 | --- | --- | --- |
-| Agent | 智能体 | The automated team member dsh-superagent runs, acting on Sources through identities such as a GitHub account and a Feishu bot |
-| Main Session | 主 Session | The DSH Session that evaluates Triggers, accepts and dispatches Tickets, and replies; `orchestrator` in code and prompts |
-| Executor Session | 执行器 Session | The DSH Session an Executor runs for one Ticket; `worker` in code and prompts |
-| Source | 来源 | A stream of events: a kind that a plugin provides, plus one instance configuration |
+| Agent | 智能体 | The automated team member claude-superagent runs, acting on Sources through identities such as a GitHub account and a Feishu bot |
+| Main Session | 主 Session | The Claude Code session that evaluates Triggers, accepts and dispatches Tickets, and replies; `orchestrator` in code and prompts |
+| Executor Session | 执行器 Session | The Claude Code session an Executor runs for one Ticket; `worker` in code and prompts |
+| Source | 来源 | A stream of events: a kind that a module registers with the host, plus one instance configuration |
 | Trigger | 触发 | One immutable event from a Source |
 | Thread | 线程 | Triggers in time order; the unit within which Evals run one at a time |
 | Correlation | 关联 | The relation between Threads that share a Trigger; it adds context only |

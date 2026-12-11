@@ -55,7 +55,7 @@ it('shows a Ticket with its stage, its Mandate details with the Trigger and Deci
   await click(all('.dt-open').find(button => button.textContent === '修复回归')!)
   expect(document.querySelector('.dt-page-title h2')?.textContent).toBe('修复回归')
   // Progress is in the Channels and the Session, so the page has no report section.
-  expect(all('.dt-section-title').map(title => title.querySelector('.dt-section-name')?.textContent)).toEqual(['授权详情', '未送达的输入', '订阅的线程'])
+  expect(all('.dt-section-title').map(title => title.querySelector('.dt-section-name')?.textContent)).toEqual(['接管会话', '授权详情', '未送达的输入', '订阅的线程'])
   expect(document.querySelector('.dt-status-line .dt-stage')?.textContent).toBe(zh.executingLabel)
   expect(document.querySelector('.dt-status-line .dt-stage .dt-spinner')).not.toBeNull()
   // A Thread this Ticket follows reads as subscribed on its page, though no other Ticket follows it.
@@ -69,8 +69,8 @@ it('shows a Ticket with its stage, its Mandate details with the Trigger and Deci
   expect(all('.dt-disclosure-body a').map(link => [link.textContent, link.getAttribute('href')])).toEqual([['飞书消息',
     'https://applink.feishu.cn/client/chat/open?openChatId=oc_1'], ['GitHub #42', 'https://github.com/acme/widgets/issues/42']])
   await click(zh['term.environment'])
-  expect(all('.dt-disclosure-body .dt-table tr').map(row => row.textContent)).toEqual(['DSH_SUPERAGENT_DIR/w/t1',
-    'DSH_SUPERAGENT_GITHUB_NUMBER—'])
+  expect(all('.dt-disclosure-body .dt-table tr').map(row => row.textContent)).toEqual(['SUPERAGENT_DIR/w/t1',
+    'SUPERAGENT_GITHUB_NUMBER—'])
   await click(document.querySelector<HTMLElement>('.dt-trigger-link')!)
   expect(tab(zh['tab.trigger']).getAttribute('aria-selected')).toBe('true')
 })
@@ -156,11 +156,11 @@ it('says why an Input was not delivered on its Ticket\'s page, in either languag
   expect(text()).toContain(en.inputRetryHint)
 })
 
-it('tells a Ticket or Thread that does not exist from a dsh-superagent that is not answering', async () => {
+it('tells a Ticket or Thread that does not exist from a claude-superagent that is not answering', async () => {
   at({ page: 'execution', id: 't9' })
   await mount()
   expect(text()).toContain(zh.ticketNotFound)
-  // While dsh-superagent restarts, DSH's web server answers every route with an empty 404.
+  // While claude-superagent restarts, the earlier host's web server answers every route with an empty 404.
   at({ page: 'execution', id: 't1' })
   server.down = true
   await remount()
@@ -221,4 +221,22 @@ it('sends one stop for a double click on Confirm', async () => {
   const confirm = find(zh.confirm)
   await act(async () => { confirm.click(); confirm.click() })
   expect(server.requests.filter(request => request.path === 'tickets/t1/stop')).toHaveLength(1)
+})
+
+it('takes a Ticket\'s Session over from its page, shows the resume command and what is held, and gives it back', async () => {
+  await mount()
+  await click('修复回归')
+  const toggle = find(zh.takeoverSwitch, '[role="switch"]')
+  expect(toggle.getAttribute('aria-checked')).toBe('false')
+  expect(text()).toContain(zh.takeoverOff)
+  expect(text()).not.toContain('claude --resume')
+  await click(toggle)
+  expect(server.requests.find(request => request.path === 'tickets/t1/takeover')).toMatchObject({ method: 'POST', body: { on: true } })
+  expect(find(zh.takeoverSwitch, '[role="switch"]').getAttribute('aria-checked')).toBe('true')
+  expect(text()).toContain('claude --resume 8f1c2d3e-0000-4000-8000-000000000001')
+  expect(text()).toContain(zh.takeoverOn)
+  expect(text()).toContain(zh.inputTakeoverHint)
+  await click(find(zh.takeoverSwitch, '[role="switch"]'))
+  expect(server.requests.filter(request => request.path === 'tickets/t1/takeover').at(-1)).toMatchObject({ body: { on: false } })
+  expect(text()).not.toContain('claude --resume')
 })

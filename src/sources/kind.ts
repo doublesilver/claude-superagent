@@ -1,5 +1,4 @@
 /** SourceKind plugin contract: configuration schema, UI form fields, policy integration, channel adapter, and thread context reader. */
-import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { z } from 'zod'
 import type { OutboundMessage, ScopeResult, Trigger } from '../core/index.ts'
 import type { Deployment } from '../deployment.ts'
@@ -69,8 +68,8 @@ export interface ThreadContext<C> {
   read(commands: Commands, trigger: Trigger, part: ContextPartName, cursor: string | undefined, config: C): Promise<ContextPart>
   /** Extracts image keys from message text that `image` can read; omitted for kinds without image support. */
   images?(text: string): string[]
-  /** Reads one image of a message in the Trigger's Thread as an attachment for `agent`. */
-  image?(agent: Agent, commands: Commands, trigger: Trigger, message: { id: string; text: string }, key: string, stateDir: string,
+  /** Reads one image of a message in the Trigger's Thread as MCP image content. */
+  image?(commands: Commands, trigger: Trigger, message: { id: string; text: string }, key: string, stateDir: string,
     signal: AbortSignal): Promise<unknown>
 }
 export interface TriggerContext {
@@ -78,7 +77,7 @@ export interface TriggerContext {
   read(commands: Commands, part: ContextPartName, cursor?: string): Promise<ContextPart>
   images(text: string): string[]
   /** @throws for a kind without image support. */
-  image(agent: Agent, commands: Commands, message: { id: string; text: string }, key: string, stateDir: string,
+  image(commands: Commands, message: { id: string; text: string }, key: string, stateDir: string,
     signal: AbortSignal): Promise<unknown>
 }
 /** Pluggable source kind descriptor registered with SourceRegistry. */

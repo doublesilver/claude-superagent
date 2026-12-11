@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { SENSITIVE_ENV_PATTERN, type SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
+import { SENSITIVE_ENV_PATTERN, type Subprocess } from '../src/infra/subprocess.ts'
 import { GIT_LOCATION, agentVariables, credentialHelper, runAsWorker, verifyDirectory, withoutDirectory, workerBin, workerGitConfig, writeEnvironment }
   from '../src/infra/environment.ts'
 import { CliError } from '../src/infra/commands.ts'
@@ -16,7 +16,7 @@ vi.setConfig({ testTimeout: 30_000 })
 const exec = promisify(execFile)
 let dir: string
 const program = (path: string, body: string): string => { writeFileSync(path, `#!/bin/sh\n${body}\n`); chmodSync(path, 0o755); return path }
-/** Worker shell environment after DSH strips credential-shaped variables. */
+/** Worker shell environment after the subprocess wrapper strips credential-shaped variables. */
 const workerEnv = (env: Record<string, string | undefined>): Record<string, string> =>
   Object.fromEntries(Object.entries(env).filter((entry): entry is [string, string] => entry[1] !== undefined && !SENSITIVE_ENV_PATTERN.test(entry[0])))
 beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'environment-')); mkdirSync(join(dir, 'real')) })
@@ -46,33 +46,33 @@ describe('worker shims', () => {
     expect([(await exec(join(bin, 'gh'), ['api', 'user'])).stdout, (await exec(join(bin, 'lark-cli'), ['im'])).stdout]).toEqual(['gh api user\n', 'lark im\n'])
     expect(readdirSync(bin)).not.toContain('git')
   })
-  it('replace only what dsh-superagent wrote and refuse anything else in its places', async () => {
+  it('replace only what claude-superagent wrote and refuse anything else in its places', async () => {
     await writeEnvironment(testDeployment({ stateDir: dir }), ['old-cli'])
     await writeEnvironment(testDeployment({ stateDir: dir }), [])
     expect(readdirSync(workerBin(dir)).sort()).toEqual(['gh', 'lark-cli'])
     // A file that merely contains the marker on a later line, a symlink to a shim, and a foreign gitconfig are all rejected.
     writeFileSync(join(workerBin(dir), 'notes'), `notes\nmore\n${readFileSync(join(workerBin(dir), 'gh'), 'utf8').split('\n')[1]}\n`)
-    await expect(writeEnvironment(testDeployment({ stateDir: dir }), [])).rejects.toThrow(`${join(workerBin(dir), 'notes')} was not written by dsh-superagent`)
+    await expect(writeEnvironment(testDeployment({ stateDir: dir }), [])).rejects.toThrow(`${join(workerBin(dir), 'notes')} was not written by claude-superagent`)
     rmSync(join(workerBin(dir), 'notes'))
     symlinkSync(join(workerBin(dir), 'gh'), join(workerBin(dir), 'link'))
-    await expect(writeEnvironment(testDeployment({ stateDir: dir }), [])).rejects.toThrow('link was not written by dsh-superagent')
+    await expect(writeEnvironment(testDeployment({ stateDir: dir }), [])).rejects.toThrow('link was not written by claude-superagent')
     rmSync(join(workerBin(dir), 'link'))
     writeFileSync(workerGitConfig(dir), '[user]\n\tname = someone\n')
-    await expect(writeEnvironment(testDeployment({ stateDir: dir }), [])).rejects.toThrow(`${workerGitConfig(dir)} was not written by dsh-superagent`)
+    await expect(writeEnvironment(testDeployment({ stateDir: dir }), [])).rejects.toThrow(`${workerGitConfig(dir)} was not written by claude-superagent`)
     expect(readFileSync(workerGitConfig(dir), 'utf8')).toBe('[user]\n\tname = someone\n')
   })
   it('replaces the files it wrote under the project\'s earlier names', async () => {
     await writeEnvironment(testDeployment({ stateDir: dir }), ['old-cli', 'older-cli'])
-    const legacy = (file: string, name: string) => writeFileSync(file, readFileSync(file, 'utf8').replace('Written by dsh-superagent', `Written by ${name}`))
-    legacy(join(workerBin(dir), 'old-cli'), 'dsh-tag'); legacy(join(workerBin(dir), 'older-cli'), 'dsh-freelancer'); legacy(workerGitConfig(dir), 'dsh-go')
+    const legacy = (file: string, name: string) => writeFileSync(file, readFileSync(file, 'utf8').replace('Written by claude-superagent', `Written by ${name}`))
+    legacy(join(workerBin(dir), 'old-cli'), 'dsh-tag'); legacy(join(workerBin(dir), 'older-cli'), 'dsh-freelancer'); legacy(workerGitConfig(dir), 'dsh-go'); legacy(join(workerBin(dir), 'gh'), 'dsh-' + 'superagent')
     await writeEnvironment(testDeployment({ stateDir: dir }), [])
     expect(readdirSync(workerBin(dir)).sort()).toEqual(['gh', 'lark-cli'])
-    expect(readFileSync(workerGitConfig(dir), 'utf8')).toContain('Written by dsh-superagent')
+    expect(readFileSync(workerGitConfig(dir), 'utf8')).toContain('Written by claude-superagent')
   })
 })
 
 describe('agent git configuration', () => {
-  it('ignores the operator\'s global and system git configuration, also after DSH drops credential-shaped variables', async () => {
+  it('ignores the operator\'s global and system git configuration, also after the host drops credential-shaped variables', async () => {
     const home = join(dir, 'home'); mkdirSync(home)
     // Operator configuration that rewrites HTTPS to SSH, enables commit signing, and sets a credential helper.
     writeFileSync(join(home, '.gitconfig'), '[url "git@github.com:"]\n\tinsteadOf = https://github.com/\n[commit]\n\tgpgsign = true\n[credential]\n\thelper = osxkeychain\n')
@@ -93,6 +93,34 @@ describe('agent git configuration', () => {
     await expect(git('-C', 'repo', 'commit', '--allow-empty', '-q', '-m', 'without identity')).rejects.toMatchObject({ stderr: expect.stringContaining('no email was given') })
     await git('-C', 'repo', '-c', 'user.name=Alice', '-c', 'user.email=alice@example.com', 'commit', '--allow-empty', '-q', '-m', 'with identity')
     expect(await git('-C', 'repo', 'log', '-1', '--format=%an <%ae> / %cn <%ce>')).toBe('Alice <alice@example.com> / Alice <alice@example.com>')
+  })
+})
+
+describe('replace objects and grafts (R3-1)', () => {
+  it('makes every agent and prepare git ignore replace refs and info/grafts, without the graft deprecation hint', async () => {
+    expect(agentVariables(dir)).toMatchObject({ GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '/dev/null/grafts' })
+    const plain = { PATH: process.env.PATH, HOME: dir, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' }
+    const git = async (env: Record<string, string | undefined>, ...args: string[]): Promise<{ stdout: string; stderr: string }> =>
+      exec('git', ['-C', join(dir, 'repo'), '-c', 'user.name=a', '-c', 'user.email=a@example.com', ...args], { env: workerEnv(env) })
+    await exec('git', ['init', '-q', '-b', 'main', join(dir, 'repo')], { env: workerEnv(plain) })
+    for (const message of ['parent', 'base']) await git(plain, 'commit', '-q', '--allow-empty', '-m', message)
+    const base = (await git(plain, 'rev-parse', 'HEAD')).stdout.trim()
+    const forged = (await git(plain, 'commit-tree', '4b825dc642cb6eb9a060e54bf8d69288fbee4904', '-m', 'forged')).stdout.trim()
+    await git(plain, 'replace', base, forged)
+    writeFileSync(join(dir, 'repo', '.git', 'info', 'grafts'), `${base}\n`)
+    // Without the variables both attacks rewrite what a later checkout sees: the forged message, and a history cut to one commit.
+    expect((await git(plain, 'log', '--format=%s', 'main')).stdout.trim()).toBe('forged')
+    const agent = { ...plain, ...agentVariables(dir), GIT_CONFIG_GLOBAL: '/dev/null' }
+    const seen = await git(agent, 'log', '--format=%s', 'main')
+    expect(seen.stdout.trim().split('\n')).toEqual(['base', 'parent'])
+    expect(seen.stderr).toBe('')
+  })
+  it('keeps the sandbox probe\'s worker git variables (scripts/sandbox-probe/settings.mjs) in step with agentVariables', async () => {
+    const script = join(import.meta.dirname, '..', 'scripts', 'sandbox-probe', 'settings.mjs')
+    const { stdout } = await exec(process.execPath, [script, dir, join(dir, 'work', 't1'), 'worker-t1', join(dir, 'claude')])
+    const probe = (JSON.parse(stdout) as { env: Record<string, string> }).env
+    const git = Object.entries(agentVariables(dir)).filter((entry): entry is [string, string] => entry[0].startsWith('GIT_') && entry[1] !== undefined)
+    expect(Object.fromEntries(Object.entries(probe).filter(([name]) => name.startsWith('GIT_')))).toEqual(Object.fromEntries(git))
   })
 })
 
@@ -118,8 +146,8 @@ it('removes every spelling of a directory from PATH and keeps the other entries'
   expect(withoutDirectory([`${bin}/`, join(dir, 'link', 'worker-bin'), '/usr/bin', 'node_modules/.bin'].join(':'), bin)).toBe('/usr/bin:node_modules/.bin')
 })
 
-/** Minimal SubprocessRuntime backed by child_process.spawn with an isolated global git config. */
-const subprocess = (config: string): SubprocessRuntime => ({
+/** Minimal Subprocess backed by child_process.spawn with an isolated global git config. */
+const subprocess = (config: string): Subprocess => ({
   spawn: ({ argv, cwd }: { argv: readonly string[]; cwd: string }) => {
     const child = spawn(argv[0]!, argv.slice(1), { cwd, env: gitEnv({ GIT_CONFIG_GLOBAL: config, GIT_CONFIG_NOSYSTEM: '1' }) })
     const output = { stdout: '', stderr: '' }
@@ -129,7 +157,7 @@ const subprocess = (config: string): SubprocessRuntime => ({
     const done = new Promise(resolve => child.on('close', code => resolve({ exitCode: code, signal: null })))
     return { done, collected: { stdout: reader('stdout'), stderr: reader('stderr') } }
   },
-}) as unknown as SubprocessRuntime
+}) as unknown as Subprocess
 describe('ticket directory check', () => {
   const signal = new AbortController().signal
   const env = () => gitEnv({ GIT_CONFIG_GLOBAL: join(dir, 'global'), GIT_CONFIG_NOSYSTEM: '1' })
@@ -152,6 +180,14 @@ describe('ticket directory check', () => {
     await git('init', '-q', 'repo')
     writeFileSync(join(dir, 'repo', '.git', 'config'), '[core\n')
     await expect(check('repo')).rejects.toThrow(/bad config/)
+  })
+  it('refuses a linked worktree (`.git` is a file) and points at `git clone --shared`', async () => {
+    await git('init', '-q', 'repo')
+    writeFileSync(join(dir, 'repo', 'f'), 'x')
+    await git('-C', 'repo', 'add', 'f')
+    await git('-C', 'repo', '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'x')
+    await git('-C', 'repo', 'worktree', 'add', '-q', join(dir, 'tree'))
+    await expect(check('tree')).rejects.toThrow('git clone --shared')
   })
   it('reports a failed command\'s exit status', async () => {
     const failing = ['sh', '-c', 'echo nope >&2; exit 3']
